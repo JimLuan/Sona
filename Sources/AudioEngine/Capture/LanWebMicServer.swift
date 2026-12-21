@@ -1,5 +1,6 @@
 import AcousticDSP
 import Foundation
+import CryptoKit
 import Network
 import Security
 import os
@@ -354,7 +355,7 @@ public actor LanWebMicServer: LanMicSessionProviding {
         case ("GET", "/"):
             markClientConnected()
             sendResponse(on: connection, status: "200 OK", contentType: "text/html; charset=utf-8", body: Data(LanWebMicPage.renderHTML(token: token).utf8))
-        case ("GET", "/api/state"):
+        case ("GET", "/api/state"), ("GET", "/status"):
             markClientConnected()
             let json = "{\"phase\":\"\(currentPhase.rawValue)\",\"sequence\":\(phaseSequence),\"durationSeconds\":\(phaseDurationSeconds)}"
             sendResponse(on: connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: Data(json.utf8))
@@ -365,7 +366,10 @@ public actor LanWebMicServer: LanMicSessionProviding {
             let samples = Self.decodeLittleEndianFloat32PCM(request.body)
             let buffer = CapturedAudioBuffer(samples: samples, sampleRate: sr > 0 ? sr : 48_000.0, sourceKind: .lanPhoneWeb, compensationApplied: false)
             deliverAudioBuffer(buffer, for: phase)
-            let ack = "{\"ok\":true,\"samples\":\(samples.count),\"phase\":\"\(phase.rawValue)\"}"
+            let byteLen = samples.count * MemoryLayout<UInt32>.size
+            let digest = SHA256.hash(data: request.body.prefix(byteLen))
+            let sha256Hex = digest.map { String(format: "%02x", $0) }.joined()
+            let ack = "{\"ok\":true,\"samples\":\(samples.count),\"phase\":\"\(phase.rawValue)\",\"sha256\":\"\(sha256Hex)\"}"
             sendResponse(on: connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: Data(ack.utf8))
         default:
             sendResponse(on: connection, status: "404 Not Found", contentType: "text/plain; charset=utf-8", body: Data("Not Found".utf8))

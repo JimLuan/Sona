@@ -3,6 +3,7 @@ import AudioEngine
 import AVFoundation
 import CoreAudio
 import Foundation
+import CryptoKit
 
 public struct SelfTestDeviceInfo: Codable, Sendable {
     public let name: String
@@ -108,6 +109,91 @@ private final class SelfSignedTrustDelegate: NSObject, URLSessionDelegate, @unch
 }
 
 public enum RealSelfTestRunner {
+
+    /// Runs a live LanWebMicServer over real TLS for external end-to-end verification
+    /// (`scripts/verify_lan_mic_live.py`). Prints newline-delimited JSON events to stdout
+    /// (`ready`, `received`, `error`) and exits cleanly on SIGTERM/SIGINT or after receiving
+    /// the expected verification phases.
+    public static func runLanMicServerForLiveVerification() -> Never {
+        setbuf(stdout, nil)
+        let semaphore = DispatchSemaphore(value: 0)
+
+        let sigTermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
+        signal(SIGTERM, SIG_IGN)
+        sigTermSource.setEventHandler {
+            semaphore.signal()
+        }
+        sigTermSource.resume()
+
+        let sigIntSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
+        signal(SIGINT, SIG_IGN)
+        sigIntSource.setEventHandler {
+            semaphore.signal()
+        }
+        sigIntSource.resume()
+
+        Task.detached(priority: .userInitiated) {
+            let server = LanWebMicServer()
+            do {
+                let info = try await server.startSession()
+                let readyPayload: [String: Any] = [
+                    "event": "ready",
+                    "url": info.url.absoluteString,
+                    "token": info.token,
+                    "pid": Int(ProcessInfo.processInfo.processIdentifier),
+                ]
+                if let data = try? JSONSerialization.data(withJSONObject: readyPayload),
+                   let line = String(data: data, encoding: .utf8) {
+                    print(line)
+                    fflush(stdout)
+                }
+
+                // Wait sequentially for primary >= 1 MB sweep upload and post-disconnect recovery upload
+                let phases: [LanMicPhase] = [.recordingCenter, .verifyingB]
+                for phase in phases {
+                    await server.setPhase(phase)
+                    let buffer = try await server.receiveAudioBuffer(for: phase, timeoutSeconds: 45.0)
+                    var rawBytes = Data(capacity: buffer.samples.count * 4)
+                    for sample in buffer.samples {
+                        var bits = sample.bitPattern.littleEndian
+                        withUnsafeBytes(of: &bits) { rawBytes.append(contentsOf: $0) }
+                    }
+                    let digest = SHA256.hash(data: rawBytes)
+                    let sha256Hex = digest.map { String(format: "%02x", $0) }.joined()
+                    let recvPayload: [String: Any] = [
+                        "event": "received",
+                        "phase": phase.rawValue,
+                        "samples": buffer.samples.count,
+                        "sampleRate": buffer.sampleRate,
+                        "sha256": sha256Hex,
+                    ]
+                    if let data = try? JSONSerialization.data(withJSONObject: recvPayload),
+                       let line = String(data: data, encoding: .utf8) {
+                        print(line)
+                        fflush(stdout)
+                    }
+                }
+                await server.stopSession()
+                semaphore.signal()
+            } catch {
+                let errPayload: [String: Any] = [
+                    "event": "error",
+                    "error": error.localizedDescription,
+                ]
+                if let data = try? JSONSerialization.data(withJSONObject: errPayload),
+                   let line = String(data: data, encoding: .utf8) {
+                    print(line)
+                    fflush(stdout)
+                }
+                await server.stopSession()
+                semaphore.signal()
+            }
+        }
+
+        semaphore.wait()
+        Foundation.exit(0)
+    }
+
     public static func runAndExit() -> Never {
         let semaphore = DispatchSemaphore(value: 0)
         final class ExitCodeBox: @unchecked Sendable {
