@@ -192,7 +192,9 @@ public final class LocalMicCapture: AudioCaptureProvider, @unchecked Sendable {
     private var latestLevelDBFS: Double = -120.0
     private var recordedSamples: [Float] = []
     private var targetSampleCount: Int = 0
-    private var recordingContinuation: CheckedContinuation<[Float], Error>?
+    private var recordingContinuation: CheckedContinuation<([Float], Double), Error>?
+    private var capturedSampleRate: Double = 48_000.0
+    private var timeoutWorkItem: DispatchWorkItem?
 
     public init(descriptor: AudioDeviceDescriptor) {
         self.deviceID = descriptor.deviceID
@@ -253,44 +255,67 @@ public final class LocalMicCapture: AudioCaptureProvider, @unchecked Sendable {
         try Task.checkCancellation()
         try prepareLocked()
 
-        let (activeEngine, inputFormat): (AVAudioEngine, AVAudioFormat) = try lock.withLock {
+        let (activeEngine, hwSampleRate): (AVAudioEngine, Double) = try lock.withLock {
             guard let activeEngine = engine else {
                 throw LocalMicCaptureError.engineStartFailed("引擎未初始化")
             }
-            let format = activeEngine.inputNode.outputFormat(forBus: 0)
-            guard format.sampleRate > 0, format.channelCount > 0 else {
+            // Query the hardware input format (inputFormat) rather than outputFormat so we never
+            // hit AVAudioEngineGraph's `format.sampleRate == inputHWFormat.sampleRate` NSException
+            // after binding a non-default CoreAudio input device.
+            let hwFormat = activeEngine.inputNode.inputFormat(forBus: 0)
+            let outFormat = activeEngine.inputNode.outputFormat(forBus: 0)
+            let effectiveRate = hwFormat.sampleRate > 0 ? hwFormat.sampleRate : outFormat.sampleRate
+            let effectiveChannels = hwFormat.channelCount > 0 ? hwFormat.channelCount : outFormat.channelCount
+            guard effectiveRate > 0, effectiveChannels > 0 else {
                 throw LocalMicCaptureError.invalidInputFormat
             }
-            return (activeEngine, format)
+            return (activeEngine, effectiveRate)
         }
 
-        let sampleRate = inputFormat.sampleRate
-        let targetCount = max(1, Int((durationSeconds * sampleRate).rounded()))
+        let targetCount = max(1, Int((durationSeconds * hwSampleRate).rounded()))
 
-        let samples: [Float] = try await withTaskCancellationHandler {
+        let (samples, actualSampleRate): ([Float], Double) = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 lock.withLock {
                     if isTapInstalled {
                         activeEngine.inputNode.removeTap(onBus: 0)
                         isTapInstalled = false
                     }
+                    timeoutWorkItem?.cancel()
+                    timeoutWorkItem = nil
                     recordedSamples.removeAll(keepingCapacity: true)
                     recordedSamples.reserveCapacity(targetCount)
+                    capturedSampleRate = hwSampleRate
                     targetSampleCount = targetCount
                     recordingContinuation = continuation
                 }
 
-                activeEngine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
+                // Passing `format: nil` instructs AVAudioEngine to use the input node's native
+                // bus format directly, preventing ObjC NSException on sample-rate / channel mismatch.
+                activeEngine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
                     self?.handleTapBuffer(buffer)
                 }
 
+                let timeout = DispatchWorkItem { [weak self] in
+                    self?.timeoutActiveRecording()
+                }
+                lock.withLock {
+                    isTapInstalled = true
+                    timeoutWorkItem = timeout
+                }
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(
+                    deadline: .now() + durationSeconds + 5.0,
+                    execute: timeout
+                )
+
                 do {
-                    lock.withLock { isTapInstalled = true }
                     if !activeEngine.isRunning {
                         try activeEngine.start()
                     }
                 } catch {
-                    let pending: CheckedContinuation<[Float], Error>? = lock.withLock {
+                    let pending: CheckedContinuation<([Float], Double), Error>? = lock.withLock {
+                        timeoutWorkItem?.cancel()
+                        timeoutWorkItem = nil
                         if isTapInstalled {
                             activeEngine.inputNode.removeTap(onBus: 0)
                             isTapInstalled = false
@@ -308,7 +333,7 @@ public final class LocalMicCapture: AudioCaptureProvider, @unchecked Sendable {
 
         return CapturedAudioBuffer(
             samples: samples,
-            sampleRate: sampleRate,
+            sampleRate: actualSampleRate,
             sourceKind: sourceKind,
             compensationApplied: false
         )
@@ -340,6 +365,7 @@ public final class LocalMicCapture: AudioCaptureProvider, @unchecked Sendable {
         let frameLength = Int(buffer.frameLength)
         guard frameLength > 0, let channelData = buffer.floatChannelData else { return }
         let ch0 = channelData[0]
+        let bufSampleRate = buffer.format.sampleRate
 
         var sumSquares: Double = 0
         for i in 0..<frameLength {
@@ -349,37 +375,70 @@ public final class LocalMicCapture: AudioCaptureProvider, @unchecked Sendable {
         let rms = sqrt(sumSquares / Double(frameLength))
         let levelDB = rms > 1e-9 ? 20.0 * log10(rms) : -120.0
 
-        var completed: (CheckedContinuation<[Float], Error>, [Float])?
+        var completed: (CheckedContinuation<([Float], Double), Error>, [Float], Double)?
+        var shouldRemoveTapAsync = false
         lock.lock()
         latestLevelDBFS = levelDB
         if recordingContinuation != nil {
+            if bufSampleRate > 0 {
+                capturedSampleRate = bufSampleRate
+            }
             let remaining = targetSampleCount - recordedSamples.count
             let toCopy = min(remaining, frameLength)
             if toCopy > 0 {
                 recordedSamples.append(contentsOf: UnsafeBufferPointer(start: ch0, count: toCopy))
             }
             if recordedSamples.count >= targetSampleCount {
-                if let activeEngine = engine, isTapInstalled {
-                    activeEngine.inputNode.removeTap(onBus: 0)
-                    isTapInstalled = false
-                }
+                timeoutWorkItem?.cancel()
+                timeoutWorkItem = nil
+                shouldRemoveTapAsync = isTapInstalled
+                isTapInstalled = false
                 let result = recordedSamples
+                let rate = capturedSampleRate
                 recordedSamples.removeAll(keepingCapacity: false)
                 if let cont = recordingContinuation {
                     recordingContinuation = nil
-                    completed = (cont, result)
+                    completed = (cont, result, rate)
                 }
             }
         }
         lock.unlock()
 
-        if let (cont, result) = completed {
-            cont.resume(returning: result)
+        if shouldRemoveTapAsync {
+            // Never call removeTap synchronously inside CoreAudio's real-time tap callback.
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self else { return }
+                self.lock.withLock {
+                    if !self.isTapInstalled, let activeEngine = self.engine {
+                        activeEngine.inputNode.removeTap(onBus: 0)
+                    }
+                }
+            }
         }
+
+        if let (cont, result, rate) = completed {
+            cont.resume(returning: (result, rate))
+        }
+    }
+
+    private func timeoutActiveRecording() {
+        lock.lock()
+        timeoutWorkItem = nil
+        if let activeEngine = engine, isTapInstalled {
+            activeEngine.inputNode.removeTap(onBus: 0)
+            isTapInstalled = false
+        }
+        recordedSamples.removeAll(keepingCapacity: false)
+        let pending = recordingContinuation
+        recordingContinuation = nil
+        lock.unlock()
+        pending?.resume(throwing: LocalMicCaptureError.captureTimedOut)
     }
 
     private func cancelActiveRecording() {
         lock.lock()
+        timeoutWorkItem?.cancel()
+        timeoutWorkItem = nil
         if let activeEngine = engine, isTapInstalled {
             activeEngine.inputNode.removeTap(onBus: 0)
             isTapInstalled = false

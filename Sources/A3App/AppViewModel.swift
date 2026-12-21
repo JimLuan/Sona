@@ -215,6 +215,17 @@ public final class AppViewModel: ObservableObject {
     // MARK: - Onboarding & TCC Silent Tap Recovery
 
     public func requestAudioCapturePermission() {
+        if launchConfig.state == nil, let tap = tapController {
+            Task { [weak self] in
+                guard let self else { return }
+                if self.currentOutputDevice == nil { await self.refreshDevices() }
+                if let target = self.currentOutputDevice {
+                    // Trigger macOS System Audio Capture TCC prompt once cleanly.
+                    try? await tap.start(targetOutputDeviceUID: target.uid)
+                    await tap.stop()
+                }
+            }
+        }
         audioCaptureGranted = true
         completeOnboardingIfReady()
     }
@@ -322,11 +333,25 @@ public final class AppViewModel: ObservableObject {
         else { appState = .emptyUncalibrated }
     }
 
+    private func ensureTapRunningForMeasurement() async {
+        guard launchConfig.state == nil else { return }
+        if currentOutputDevice == nil {
+            await refreshDevices()
+        }
+        guard let target = currentOutputDevice else { return }
+        dspController?.updateSampleRate(target.sampleRate)
+        if let tap = tapController, !(await tap.isRunning) {
+            try? await tap.start(targetOutputDeviceUID: target.uid)
+        }
+    }
+
     public func beginEnvironmentCheck() async {
         appState = .wizard(step: .environmentCheck, issue: nil)
         isWizardBusy = true
         wizardStatusText = "正在检测环境安静度与音箱音量…"
         wizardProgress = 0.35
+
+        await ensureTapRunningForMeasurement()
 
         guard let orchestrator, let mic = makeCaptureProvider() else {
             wizardProgress = 1.0
@@ -355,6 +380,8 @@ public final class AppViewModel: ObservableObject {
         guard case .wizard(let step, _) = appState, case .measuringPoint(let position) = step else { return }
         isWizardBusy = true
         wizardStatusText = "正在听取「\(position.displayName)」声音… 请保持安静"
+
+        await ensureTapRunningForMeasurement()
 
         guard let orchestrator, let mic = makeCaptureProvider() else {
             let sample = A3SampleAcousticFixtures.makeSampleProfile()
@@ -393,6 +420,8 @@ public final class AppViewModel: ObservableObject {
         isWizardBusy = true
         wizardProgress = 0.55
         wizardStatusText = "正在开启实时校准，播放验证音实测真实效果…"
+
+        await ensureTapRunningForMeasurement()
 
         let target = currentOutputDevice ?? A3SampleAcousticFixtures.sampleSpeaker
         let binding = OutputDeviceBinding(
