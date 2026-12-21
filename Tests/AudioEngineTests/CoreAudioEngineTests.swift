@@ -401,7 +401,10 @@ struct CoreAudioEngineTests {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("a3-profile-test-\(UUID().uuidString)", isDirectory: true)
         let suite = "com.a3acoustic.calibrator.test.\(UUID().uuidString)"
-        defer { try? FileManager.default.removeItem(at: tempDir) }
+        defer {
+            try? FileManager.default.removeItem(at: tempDir)
+            cleanupTestUserDefaultsSuite(suite)
+        }
 
         let store = ProfileStore(baseDirectoryURL: tempDir, userDefaultsSuiteName: suite)
         #expect(try store.loadProfile() == nil)
@@ -430,7 +433,10 @@ struct CoreAudioEngineTests {
         let caches = root.appendingPathComponent("Caches", isDirectory: true)
         let prefsPlist = root.appendingPathComponent("com.a3acoustic.calibrator.plist")
         let suite = "com.a3acoustic.calibrator.uninstall.\(UUID().uuidString)"
-        defer { try? FileManager.default.removeItem(at: root) }
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            cleanupTestUserDefaultsSuite(suite)
+        }
 
         try FileManager.default.createDirectory(at: caches, withIntermediateDirectories: true)
         try Data("cache".utf8).write(to: caches.appendingPathComponent("dummy.bin"))
@@ -476,6 +482,19 @@ struct CoreAudioEngineTests {
     }
 
     // MARK: - Helpers
+
+    private func cleanupTestUserDefaultsSuite(_ suiteName: String) {
+        if let defaults = UserDefaults(suiteName: suiteName) {
+            defaults.removePersistentDomain(forName: suiteName)
+            defaults.synchronize()
+        }
+        if let libraryURL = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first {
+            let plistURL = libraryURL
+                .appendingPathComponent("Preferences", isDirectory: true)
+                .appendingPathComponent("\(suiteName).plist")
+            try? FileManager.default.removeItem(at: plistURL)
+        }
+    }
 
     private func measureSineGainDB(engine: RealtimeDSPEngine, freqHz: Double, sampleRate: Double) -> Double {
         let totalFrames = Int(sampleRate * 0.25)

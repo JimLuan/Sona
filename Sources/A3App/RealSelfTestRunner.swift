@@ -167,7 +167,10 @@ public enum RealSelfTestRunner {
         sigIntSource.resume()
 
         Task.detached(priority: .userInitiated) {
-            let server = LanWebMicServer()
+            let tlsTempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("a3-live-lanmic-tls-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tlsTempDir) }
+            let server = LanWebMicServer(tlsStorageDirectory: tlsTempDir)
             do {
                 let info = try await server.startSession()
                 let readyPayload: [String: Any] = [
@@ -236,9 +239,46 @@ public enum RealSelfTestRunner {
     ///   1 = FAIL (hardware/playback/DSP/wizard crash or failure)
     ///   2 = BLOCKED_TCC or ACOUSTIC_COUPLING_LOW (audio played cleanly on DAC & mic captured, but room mic delta < 3 dB e.g. headphones/low volume, or TCC blocked)
 
+    private static func cleanupIsolatedSuite(_ suiteName: String) {
+        if let defaults = UserDefaults(suiteName: suiteName) {
+            defaults.removePersistentDomain(forName: suiteName)
+            defaults.synchronize()
+        }
+        if let libraryURL = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first {
+            let plistURL = libraryURL
+                .appendingPathComponent("Preferences", isDirectory: true)
+                .appendingPathComponent("\(suiteName).plist")
+            try? FileManager.default.removeItem(at: plistURL)
+        }
+    }
+
     @MainActor
     private static func runNonSnapshotWizardFlow() async -> (Bool, Bool, String, String) {
-        let vm = A3AppDependencyAssembly.makeViewModel(launchConfig: SnapshotLaunchConfig(state: nil, appearance: nil))
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("a3-selftest-wizard-\(UUID().uuidString)", isDirectory: true)
+        let appSupportDir = tempRoot.appendingPathComponent("AppSupport", isDirectory: true)
+        let cachesDir = tempRoot.appendingPathComponent("Caches", isDirectory: true)
+        let prefsFile = tempRoot.appendingPathComponent("Prefs.plist")
+        let tlsDir = tempRoot.appendingPathComponent("TLS", isDirectory: true)
+        let suiteName = "com.a3acoustic.calibrator.selftest.\(UUID().uuidString)"
+        defer {
+            try? FileManager.default.removeItem(at: tempRoot)
+            cleanupIsolatedSuite(suiteName)
+        }
+
+        let uninstaller = CleanUninstaller(
+            appSupportURL: appSupportDir,
+            cachesURL: cachesDir,
+            preferencesPlistURL: prefsFile,
+            userDefaultsSuiteName: suiteName
+        )
+        let vm = A3AppDependencyAssembly.makeViewModel(
+            launchConfig: SnapshotLaunchConfig(state: nil, appearance: nil),
+            profileBaseDirectoryURL: appSupportDir,
+            userDefaultsSuiteName: suiteName,
+            tlsStorageDirectory: tlsDir,
+            cleanUninstaller: uninstaller
+        )
         await vm.bootstrap()
         await vm.startWizard()
         let enteredSelectMic: Bool
@@ -785,7 +825,10 @@ public enum RealSelfTestRunner {
     // MARK: - 4. Real LanWebMicServer TLS Handshake + PCM Upload
 
     private static func checkLanWebMic() async -> SelfTestLanMicReport {
-        let server = LanWebMicServer()
+        let tlsTempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("a3-selftest-lanmic-tls-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tlsTempDir) }
+        let server = LanWebMicServer(tlsStorageDirectory: tlsTempDir)
         do {
             let info = try await server.startSession()
             await server.setPhase(.noiseCheck, durationSeconds: 1.0)

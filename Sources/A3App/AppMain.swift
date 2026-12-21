@@ -207,17 +207,25 @@ public enum A3AppDependencyAssembly {
     public static func makeViewModel(
         launchConfig: SnapshotLaunchConfig = .parse(),
         profileBaseDirectoryURL: URL? = nil,
+        userDefaultsSuiteName: String? = nil,
+        tlsStorageDirectory: URL? = nil,
         cleanUninstaller: CleanUninstaller? = nil
     ) -> AppViewModel {
         if launchConfig.state != nil {
             return AppViewModel(launchConfig: launchConfig)
         }
 
+        let resolvedSuiteName = userDefaultsSuiteName
+            ?? cleanUninstaller?.userDefaultsSuiteName
+            ?? AudioEngineConstants.bundleIdentifier
         let dspEngine = try? RealtimeDSPEngine()
         let tapController = dspEngine.map { ProcessTapController(dspEngine: $0) }
         let deviceMonitor = OutputDeviceMonitor()
-        let lanMicServer = LanWebMicServer()
-        let profileStore = ProfileStore(baseDirectoryURL: profileBaseDirectoryURL)
+        let lanMicServer = LanWebMicServer(tlsStorageDirectory: tlsStorageDirectory)
+        let profileStore = ProfileStore(
+            baseDirectoryURL: profileBaseDirectoryURL,
+            userDefaultsSuiteName: resolvedSuiteName
+        )
         let orchestrator = dspEngine.map {
             CalibrationOrchestrator(
                 dspController: $0,
@@ -225,7 +233,10 @@ public enum A3AppDependencyAssembly {
                 profileStore: profileStore
             )
         }
-        let uninstaller = cleanUninstaller ?? CleanUninstaller()
+        let uninstaller = cleanUninstaller ?? CleanUninstaller(
+            appSupportURL: profileBaseDirectoryURL,
+            userDefaultsSuiteName: resolvedSuiteName
+        )
         let captureFactory: @Sendable (MicSourceKind, AudioDeviceDescriptor?) -> any AudioCaptureProvider = { kind, descriptor in
             switch kind {
             case .lanPhoneWeb:
@@ -436,16 +447,6 @@ extension AppViewModel {
         } else {
             await restoreOriginalSound()
             try? profileStore?.clearAllData()
-            if launchConfig.state == nil {
-                UserDefaults(suiteName: A3Constants.bundleIdentifier)?.removePersistentDomain(forName: A3Constants.bundleIdentifier)
-                let fm = FileManager.default
-                if let dir = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
-                    try? fm.removeItem(at: dir.appendingPathComponent(A3Constants.appSupportFolderName, isDirectory: true))
-                }
-                if let dir = fm.urls(for: .cachesDirectory, in: .userDomainMask).first {
-                    try? fm.removeItem(at: dir.appendingPathComponent(A3Constants.bundleIdentifier, isDirectory: true))
-                }
-            }
         }
 
         activeProfile = nil
