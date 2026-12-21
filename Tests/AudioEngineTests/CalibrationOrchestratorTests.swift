@@ -1,0 +1,478 @@
+import AcousticDSP
+@testable import AudioEngine
+import Foundation
+import os
+import Testing
+
+@Suite("CalibrationOrchestratorTests")
+struct CalibrationOrchestratorTests {
+    // MARK: - Test Doubles & Synthetic Room Simulator
+
+    private final class MockDSPController: RealtimeDSPControlling, @unchecked Sendable {
+        struct State {
+            var sampleRate: Double = 48_000.0
+            var activePreset: FilterPreset?
+            var calibratedB: Bool = false
+            var loudnessAlignEnabled: Bool = false
+            var isInjecting: Bool = false
+            var appliedPresets: [FilterPreset] = []
+            var loudnessStatesDuringBSweep: [Bool] = []
+            var abModesDuringBSweep: [Bool] = []
+        }
+
+        let lock = OSAllocatedUnfairLock(initialState: State())
+
+        func updateSampleRate(_ sampleRate: Double) {
+            lock.withLock { $0.sampleRate = sampleRate }
+        }
+
+        @discardableResult
+        func applyPreset(_ preset: FilterPreset, sampleRate: Double) -> Bool {
+            lock.withLock {
+                $0.sampleRate = sampleRate
+                $0.activePreset = preset
+                $0.appliedPresets.append(preset)
+            }
+            return true
+        }
+
+        func setABMode(calibratedB: Bool) {
+            lock.withLock { $0.calibratedB = calibratedB }
+        }
+
+        func setLoudnessAlign(enabled: Bool) {
+            lock.withLock { $0.loudnessAlignEnabled = enabled }
+        }
+
+        func startInjection(samples: [Float], channels: Int, loop: Bool) {
+            lock.withLock {
+                $0.isInjecting = true
+                if $0.calibratedB {
+                    $0.loudnessStatesDuringBSweep.append($0.loudnessAlignEnabled)
+                    $0.abModesDuringBSweep.append($0.calibratedB)
+                }
+            }
+        }
+
+        func stopInjection() {
+            lock.withLock { $0.isInjecting = false }
+        }
+
+        func readTelemetry() -> TapHealthSnapshot {
+            let sr = lock.withLock { $0.sampleRate }
+            return TapHealthSnapshot(
+                isRunning: true,
+                tccSilenceDetected: false,
+                totalBuffers: 100,
+                nonZeroBuffers: 100,
+                consecutiveZeroBuffers: 0,
+                inputPeak: 0.2,
+                outputPeak: 0.2,
+                publishedGeneration: 1,
+                consumedGeneration: 1,
+                sampleRate: sr
+            )
+        }
+
+        func resetStates() {}
+
+        var snapshot: State { lock.withLock { $0 } }
+    }
+
+    private final class MockProfileStore: ProfileStoring, @unchecked Sendable {
+        private let lock = OSAllocatedUnfairLock<CalibrationProfile?>(initialState: nil)
+
+        func loadProfile() throws -> CalibrationProfile? {
+            lock.withLock { $0 }
+        }
+
+        func saveProfile(_ profile: CalibrationProfile) throws {
+            lock.withLock { $0 = profile }
+        }
+
+        func clearAllData() throws {
+            lock.withLock { $0 = nil }
+        }
+    }
+
+    private final class SyntheticMicProvider: AudioCaptureProvider, @unchecked Sendable {
+        let sourceKind: MicSourceKind
+        let displayName: String
+        private let handler: @Sendable (Double, LanMicPhase) async throws -> CapturedAudioBuffer
+
+        init(
+            sourceKind: MicSourceKind = .continuityCamera,
+            displayName: String = "模拟 iPhone 麦",
+            handler: @escaping @Sendable (Double, LanMicPhase) async throws -> CapturedAudioBuffer
+        ) {
+            self.sourceKind = sourceKind
+            self.displayName = displayName
+            self.handler = handler
+        }
+
+        func prepare() async throws {}
+
+        func record(durationSeconds: Double, phase: LanMicPhase) async throws -> CapturedAudioBuffer {
+            try await handler(durationSeconds, phase)
+        }
+
+        func currentInputLevelDBFS() async -> Double { -24.0 }
+        func stop() async {}
+    }
+
+    private final class SyntheticRoomAnalyzer: CalibrationAcousticAnalyzing, @unchecked Sendable {
+        struct RoomMode: Sendable {
+            let frequencyHz: Double
+            let centerGainDB: Double
+            let leftGainDB: Double
+            let rightGainDB: Double
+            let q: Double
+        }
+
+        private let base = DefaultCalibrationAcousticAnalyzer()
+        private let dsp: MockDSPController
+        private let modes: [RoomMode]
+        private let filterEffectivenessScale: Double
+        private let forceLowQualityFirstCount: Int
+        private let captureCounter = OSAllocatedUnfairLock(initialState: 0)
+
+        init(
+            dsp: MockDSPController,
+            modes: [RoomMode],
+            filterEffectivenessScale: Double = 1.0,
+            forceLowQualityFirstCount: Int = 0
+        ) {
+            self.dsp = dsp
+            self.modes = modes
+            self.filterEffectivenessScale = filterEffectivenessScale
+            self.forceLowQualityFirstCount = forceLowQualityFirstCount
+        }
+
+        func generatePinkNoise(durationSeconds: Double, targetDBFS: Double, sampleRate: Double) -> [Float] {
+            base.generatePinkNoise(durationSeconds: durationSeconds, targetDBFS: targetDBFS, sampleRate: sampleRate)
+        }
+
+        func generateMeasurementSweep(sampleRate: Double) -> [Float] {
+            base.generateMeasurementSweep(sampleRate: sampleRate)
+        }
+
+        func measureNoiseFloorDBFS(_ buffer: CapturedAudioBuffer) -> Double {
+            base.measureNoiseFloorDBFS(buffer)
+        }
+
+        func measurePeakDBFS(_ buffer: CapturedAudioBuffer) -> Double {
+            base.measurePeakDBFS(buffer)
+        }
+
+        func analyzeSweepCapture(
+            _ buffer: CapturedAudioBuffer,
+            position: MeasurementPosition
+        ) -> MeasurementPoint {
+            let callNum = captureCounter.withLock { count -> Int in
+                count += 1
+                return count
+            }
+            if callNum <= forceLowQualityFirstCount {
+                let emptyCurve = FrequencyResponseCurve(
+                    frequenciesHz: DefaultCalibrationAcousticAnalyzer.defaultGridFrequencies,
+                    magnitudesDB: DefaultCalibrationAcousticAnalyzer.defaultGridFrequencies.map { _ in 0.0 }
+                )
+                return MeasurementPoint(
+                    position: position,
+                    curve: emptyCurve,
+                    snrDB: 8.0,
+                    psnrDB: 12.0,
+                    coherence20To300Hz: 0.65
+                )
+            }
+
+            let dspState = dsp.snapshot
+            let freqs = DefaultCalibrationAcousticAnalyzer.defaultGridFrequencies
+            let mags: [Double] = freqs.map { f in
+                var db = 0.0
+                for mode in modes {
+                    let ratio = f / mode.frequencyHz
+                    let detune = (ratio - 1.0 / ratio) * mode.q
+                    let weight = 1.0 / (1.0 + detune * detune)
+                    let gain: Double
+                    switch position {
+                    case .center: gain = mode.centerGainDB
+                    case .left: gain = mode.leftGainDB
+                    case .right: gain = mode.rightGainDB
+                    }
+                    db += gain * weight
+                }
+                if dspState.calibratedB, let preset = dspState.activePreset {
+                    let filterDB = DefaultCalibrationAcousticAnalyzer.combinedFilterResponseDB(
+                        sections: preset.sections,
+                        at: f
+                    )
+                    db += filterDB * filterEffectivenessScale
+                }
+                return db
+            }
+
+            let curve = FrequencyResponseCurve(frequenciesHz: freqs, magnitudesDB: mags, sampleRate: buffer.sampleRate)
+            return MeasurementPoint(
+                position: position,
+                curve: curve,
+                snrDB: 32.0,
+                psnrDB: 38.0,
+                coherence20To300Hz: 0.97
+            )
+        }
+
+        func computePowerAverageCurve(from points: [MeasurementPoint]) -> FrequencyResponseCurve {
+            base.computePowerAverageCurve(from: points)
+        }
+
+        func computeTargetCurve(from averagedCurve: FrequencyResponseCurve) -> FrequencyResponseCurve {
+            base.computeTargetCurve(from: averagedCurve)
+        }
+
+        func solveInitialPresets(
+            averagedCurve: FrequencyResponseCurve,
+            targetCurve: FrequencyResponseCurve
+        ) -> [CalibrationIntensity: FilterPreset] {
+            base.solveInitialPresets(averagedCurve: averagedCurve, targetCurve: targetCurve)
+        }
+
+        func evaluateAndRefineClosedLoop(
+            H_A_center: FrequencyResponseCurve,
+            H_A_avg: FrequencyResponseCurve,
+            H_B_center: FrequencyResponseCurve,
+            targetCurve: FrequencyResponseCurve,
+            currentPreset: FilterPreset,
+            round: Int,
+            maxRounds: Int
+        ) -> ClosedLoopEvaluationOutcome {
+            base.evaluateAndRefineClosedLoop(
+                H_A_center: H_A_center,
+                H_A_avg: H_A_avg,
+                H_B_center: H_B_center,
+                targetCurve: targetCurve,
+                currentPreset: currentPreset,
+                round: round,
+                maxRounds: maxRounds
+            )
+        }
+    }
+
+    // MARK: - Tests
+
+    @Test("Environment check passes clean room and flags noisy, quiet, or clipping conditions")
+    func environmentCheckPassesAndDetectsIssues() async throws {
+        let dsp = MockDSPController()
+        let orchestrator = CalibrationOrchestrator(dspController: dsp)
+
+        let goodMic = SyntheticMicProvider { _, phase in
+            let amp: Float = (phase == .noiseCheck) ? pow(10.0, -55.0 / 20.0) : pow(10.0, -12.0 / 20.0)
+            return CapturedAudioBuffer(samples: [Float](repeating: amp, count: 4800), sampleRate: 48_000, sourceKind: .continuityCamera)
+        }
+        let passResult = try await orchestrator.runEnvironmentCheck(mic: goodMic)
+        #expect(passResult.passed)
+        #expect(passResult.issue == nil)
+        #expect(abs(passResult.noiseFloorDBFS - (-55.0)) < 0.5)
+        #expect(abs(passResult.playbackPeakDBFS - (-12.0)) < 0.5)
+
+        let noisyMic = SyntheticMicProvider { _, _ in
+            let amp: Float = pow(10.0, -30.0 / 20.0)
+            return CapturedAudioBuffer(samples: [Float](repeating: amp, count: 4800), sampleRate: 48_000, sourceKind: .builtInMac)
+        }
+        let noisyResult = try await orchestrator.runEnvironmentCheck(mic: noisyMic)
+        #expect(!noisyResult.passed)
+        #expect(noisyResult.issue == .tooNoisy)
+
+        let quietPlaybackMic = SyntheticMicProvider { _, phase in
+            let amp: Float = (phase == .noiseCheck) ? pow(10.0, -60.0 / 20.0) : pow(10.0, -34.0 / 20.0)
+            return CapturedAudioBuffer(samples: [Float](repeating: amp, count: 4800), sampleRate: 48_000, sourceKind: .usbMeasurement)
+        }
+        let lowVolResult = try await orchestrator.runEnvironmentCheck(mic: quietPlaybackMic)
+        #expect(!lowVolResult.passed)
+        #expect(lowVolResult.issue == .volumeTooLow)
+
+        let clipMic = SyntheticMicProvider { _, phase in
+            let amp: Float = (phase == .noiseCheck) ? pow(10.0, -60.0 / 20.0) : 0.99
+            return CapturedAudioBuffer(samples: [Float](repeating: amp, count: 4800), sampleRate: 48_000, sourceKind: .usbMeasurement)
+        }
+        let clipResult = try await orchestrator.runEnvironmentCheck(mic: clipMic)
+        #expect(!clipResult.passed)
+        #expect(clipResult.issue == .volumeTooLoud)
+    }
+
+    @Test("Full A/B closed-loop calibration converges across 2 rounds in resonant synthetic room")
+    func fullClosedLoopConvergenceInSyntheticResonantRoom() async throws {
+        let dsp = MockDSPController()
+        let store = MockProfileStore()
+        let analyzer = SyntheticRoomAnalyzer(
+            dsp: dsp,
+            modes: [
+                .init(frequencyHz: 63.0, centerGainDB: 10.5, leftGainDB: 8.5, rightGainDB: 9.0, q: 3.5),
+                .init(frequencyHz: 125.0, centerGainDB: 6.5, leftGainDB: 5.5, rightGainDB: 6.0, q: 3.0),
+            ],
+            filterEffectivenessScale: 0.72
+        )
+        let orchestrator = CalibrationOrchestrator(
+            dspController: dsp,
+            profileStore: store,
+            analyzer: analyzer,
+            sweepCaptureDurationSeconds: 0.05
+        )
+        let mic = SyntheticMicProvider { _, _ in
+            CapturedAudioBuffer(samples: [Float](repeating: 0.1, count: 2400), sampleRate: 48_000, sourceKind: .continuityCamera)
+        }
+
+        let center = try await orchestrator.capturePoint(.center, mic: mic)
+        let left = try await orchestrator.capturePoint(.left, mic: mic)
+        let right = try await orchestrator.capturePoint(.right, mic: mic)
+
+        let binding = OutputDeviceBinding(deviceUID: "a3-uid-01", deviceName: "理性派 A3", sampleRate: 48_000)
+        let profile = try await orchestrator.runClosedLoopCalibration(
+            points: [center, left, right],
+            mic: mic,
+            targetDevice: binding,
+            intensity: .standard
+        )
+
+        let report = profile.verificationReport
+        #expect(report.verified)
+        #expect(!report.flatRoomBypass)
+        #expect(report.convergedRounds == 2)
+        #expect(report.H_A_center != report.H_A_avg)
+        #expect(report.peakExcessAfterDB < report.peakExcessBeforeDB)
+        #expect(report.stdDevAfterDB < report.stdDevBeforeDB)
+        #expect(report.midHighDeltaDB < 0.5)
+
+        let activePreset = try #require(profile.activePreset)
+        #expect(!activePreset.sections.isEmpty)
+        for section in activePreset.sections {
+            #expect(section.gainDB <= 0.0)
+            #expect(section.frequencyHz >= 25.0)
+            #expect(section.frequencyHz <= 300.0)
+        }
+
+        // Loudness align must be OFF during B verification sweeps and ON after convergence.
+        let dspSnapshot = dsp.snapshot
+        #expect(dspSnapshot.loudnessStatesDuringBSweep == [false, false])
+        #expect(dspSnapshot.abModesDuringBSweep == [true, true])
+        #expect(dspSnapshot.loudnessAlignEnabled)
+        #expect(dspSnapshot.calibratedB)
+        #expect(try store.loadProfile()?.id == profile.id)
+    }
+
+    @Test("Flat room bypasses peak-cut ratio gate and passes closed-loop verification")
+    func flatRoomBoundaryBypassesRatioGateAndVerifies() async throws {
+        let dsp = MockDSPController()
+        let analyzer = SyntheticRoomAnalyzer(
+            dsp: dsp,
+            modes: [
+                .init(frequencyHz: 70.0, centerGainDB: 0.6, leftGainDB: 0.4, rightGainDB: 0.5, q: 2.5),
+            ],
+            filterEffectivenessScale: 1.0
+        )
+        let orchestrator = CalibrationOrchestrator(
+            dspController: dsp,
+            analyzer: analyzer,
+            sweepCaptureDurationSeconds: 0.05
+        )
+        let mic = SyntheticMicProvider { _, _ in
+            CapturedAudioBuffer(samples: [Float](repeating: 0.1, count: 2400), sampleRate: 48_000, sourceKind: .usbMeasurement)
+        }
+
+        let points = [
+            try await orchestrator.capturePoint(.center, mic: mic),
+            try await orchestrator.capturePoint(.left, mic: mic),
+            try await orchestrator.capturePoint(.right, mic: mic),
+        ]
+
+        let binding = OutputDeviceBinding(deviceUID: "a3-flat", deviceName: "理性派 A3", sampleRate: 48_000)
+        let profile = try await orchestrator.runClosedLoopCalibration(
+            points: points,
+            mic: mic,
+            targetDevice: binding,
+            intensity: .standard
+        )
+
+        #expect(profile.verificationReport.flatRoomBypass)
+        #expect(profile.verificationReport.verified)
+        #expect(profile.verificationReport.convergedRounds == 1)
+        #expect(dsp.snapshot.loudnessAlignEnabled)
+    }
+
+    @Test("Broken physical routing fails closed-loop gate and restores original sound")
+    func physicalVerificationFailureRestoresOriginalSound() async throws {
+        let dsp = MockDSPController()
+        let store = MockProfileStore()
+        let analyzer = SyntheticRoomAnalyzer(
+            dsp: dsp,
+            modes: [
+                .init(frequencyHz: 65.0, centerGainDB: 9.0, leftGainDB: 8.5, rightGainDB: 8.8, q: 3.5),
+            ],
+            filterEffectivenessScale: 0.0
+        )
+        let orchestrator = CalibrationOrchestrator(
+            dspController: dsp,
+            profileStore: store,
+            analyzer: analyzer,
+            sweepCaptureDurationSeconds: 0.05
+        )
+        let mic = SyntheticMicProvider { _, _ in
+            CapturedAudioBuffer(samples: [Float](repeating: 0.1, count: 2400), sampleRate: 48_000, sourceKind: .builtInMac)
+        }
+
+        let points = [
+            try await orchestrator.capturePoint(.center, mic: mic),
+            try await orchestrator.capturePoint(.left, mic: mic),
+            try await orchestrator.capturePoint(.right, mic: mic),
+        ]
+        let binding = OutputDeviceBinding(deviceUID: "a3-broken", deviceName: "理性派 A3", sampleRate: 48_000)
+
+        var caughtVerificationFailure = false
+        do {
+            _ = try await orchestrator.runClosedLoopCalibration(
+                points: points,
+                mic: mic,
+                targetDevice: binding,
+                intensity: .standard
+            )
+        } catch let error as CalibrationOrchestratorError {
+            if case .physicalVerificationFailed(let report) = error {
+                caughtVerificationFailure = true
+                #expect(!report.verified)
+                #expect(report.failureReason != nil)
+            }
+        }
+
+        #expect(caughtVerificationFailure)
+        #expect(!dsp.snapshot.calibratedB)
+        #expect(!dsp.snapshot.loudnessAlignEnabled)
+        #expect(try store.loadProfile() == nil)
+    }
+
+    @Test("Capture point auto-retries after quality gate failure and cancel restores A-mode")
+    func capturePointAutoRetriesAndCancellationRecovery() async throws {
+        let dsp = MockDSPController()
+        let analyzer = SyntheticRoomAnalyzer(
+            dsp: dsp,
+            modes: [.init(frequencyHz: 80.0, centerGainDB: 5.0, leftGainDB: 4.0, rightGainDB: 4.5, q: 3.0)],
+            forceLowQualityFirstCount: 1
+        )
+        let orchestrator = CalibrationOrchestrator(
+            dspController: dsp,
+            analyzer: analyzer,
+            sweepCaptureDurationSeconds: 0.05,
+            maxCaptureRetries: 2
+        )
+        let mic = SyntheticMicProvider { _, _ in
+            CapturedAudioBuffer(samples: [Float](repeating: 0.1, count: 2400), sampleRate: 48_000, sourceKind: .continuityCamera)
+        }
+
+        let point = try await orchestrator.capturePoint(.center, mic: mic)
+        #expect(point.snrDB >= A3Constants.minSNR20To300HzDB)
+        #expect(point.coherence20To300Hz >= A3Constants.minCoherence20To300Hz)
+
+        await orchestrator.cancel()
+        #expect(!dsp.snapshot.calibratedB)
+        #expect(!dsp.snapshot.isInjecting)
+    }
+}
