@@ -1,0 +1,4 @@
+module CRealtimeDSP {
+    header "CRealtimeDSP.h"
+    export *
+}
