@@ -56,6 +56,11 @@
    * 依次真实拉起打包 `.app` 的 5 个关键 GUI 快照状态：`onboarding`、`empty`、`wizard-qr`、`wizard-verify`、`active-ab`。
    * 每个状态启动后等待窗口初始化稳定，断言进程存活（未提前退出或触发崩溃信号），随后发送 `SIGTERM` 验证干净退出。
 
+
+4. **真播音 → 空气 → 真录回与非快照真实向导全链路（Layer 3c，`--run-live-acoustic-wizard-test`）**：
+   * 真实通过 `ProcessTapController` 往物理输出设备播放 1.8s `-12 dBFS` 粉红噪声、4.45s 对数扫频与 3.0s 低频参考试听曲（A → B 实时切换），同时使用 `LocalMicCapture` 真实录下房间空气声音。
+   * 硬断言：输出端非零缓冲、零格式错误、`tapOutputPeak > 0.02`；播音期间麦克风电平相对安静底噪抬升 `>= 3.0 dB`（确认声音真实从音箱播出且被麦克风听见；若佩戴耳机导致空气耦合低于 3 dB 如实标为 `ACOUSTIC_COUPLING_LOW` 退出码 `2`）；非快照模式 `AppViewModel` 真实走通 `bootstrap()` → `startWizard()` → `selectMicSource(.builtInMac)` → `beginEnvironmentCheck()` 并进入 `.measuringPoint(.center)`。
+
 ### Layer 4 — 崩溃看门狗与 macOS Unified Log 审计
 
 1. **崩溃报告看门狗**：

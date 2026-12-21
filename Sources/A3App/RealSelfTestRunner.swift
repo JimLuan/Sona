@@ -81,6 +81,40 @@ public struct SelfTestHeterogeneousClosedLoopReport: Codable, Sendable {
     public let error: String?
 }
 
+
+public struct LiveAcousticWizardReport: Codable, Sendable {
+    public let timestampISO8601: String
+    public let status: String
+    public let exitCode: Int32
+    public let outputDeviceName: String
+    public let outputSampleRate: Double
+    public let inputDeviceName: String
+    public let inputSampleRate: Double
+    public let ambientNoiseRMSDBFS: Double
+    public let pinkNoiseMicRMSDBFS: Double
+    public let audibleDeltaDB: Double
+    public let acousticCouplingVerified: Bool
+    public let sweepPlaybackDurationSec: Double
+    public let sweepMicRMSDBFS: Double
+    public let sweepMicPeakDBFS: Double
+    public let realRoomSNRDB: Double
+    public let realRoomCoherence: Double
+    public let realRoomPeakHz: Double
+    public let realRoomPeakExcessDB: Double
+    public let wizardEnteredSelectMic: Bool
+    public let wizardEnvironmentCheckRan: Bool
+    public let wizardFinalState: String
+    public let wizardStatusText: String
+    public let referenceTrackPlayedSec: Double
+    public let referenceTrackMicRMSDBFS: Double
+    public let referenceTrackDeltaDB: Double
+    public let tapNonZeroBuffers: UInt64
+    public let tapFormatErrorCount: UInt64
+    public let tapOutputPeak: Float
+    public let note: String?
+    public let error: String?
+}
+
 public struct RealSelfTestReport: Codable, Sendable {
     public let timestampISO8601: String
     public let osVersion: String
@@ -192,6 +226,283 @@ public enum RealSelfTestRunner {
 
         semaphore.wait()
         Foundation.exit(0)
+    }
+
+
+    /// Runs a real audible speaker -> air -> microphone loopback + non-snapshot AppViewModel wizard
+    /// & reference track playback test.
+    /// Exit codes:
+    ///   0 = PASS (real playback, mic capture, wizard flow, reference track, and >= 3 dB acoustic coupling verified)
+    ///   1 = FAIL (hardware/playback/DSP/wizard crash or failure)
+    ///   2 = BLOCKED_TCC or ACOUSTIC_COUPLING_LOW (audio played cleanly on DAC & mic captured, but room mic delta < 3 dB e.g. headphones/low volume, or TCC blocked)
+
+    @MainActor
+    private static func runNonSnapshotWizardFlow() async -> (Bool, Bool, String, String) {
+        let vm = A3AppDependencyAssembly.makeViewModel(launchConfig: SnapshotLaunchConfig(state: nil, appearance: nil))
+        await vm.bootstrap()
+        await vm.startWizard()
+        let enteredSelectMic: Bool
+        if case .wizard(let step, _) = vm.appState, step == .selectMic {
+            enteredSelectMic = true
+        } else {
+            enteredSelectMic = false
+        }
+        await vm.selectMicSource(.builtInMac)
+        await vm.beginEnvironmentCheck()
+        let envPassed: Bool
+        if case .wizard(let step, let issue) = vm.appState, step == .measuringPoint(.center), issue == nil {
+            envPassed = true
+        } else {
+            envPassed = false
+        }
+        let finalStateDesc = String(describing: vm.appState)
+        let statusText = vm.wizardStatusText
+        await vm.cancelWizard()
+        return (enteredSelectMic, envPassed, finalStateDesc, statusText)
+    }
+
+    public static func runLiveAcousticWizardTestAndExit() -> Never {
+        final class DoneBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _done = false
+            private var _code: Int32 = 1
+            var isDone: Bool { lock.withLock { _done } }
+            var code: Int32 { lock.withLock { _code } }
+            func finish(code: Int32) {
+                lock.withLock {
+                    _code = code
+                    _done = true
+                }
+            }
+        }
+        let doneBox = DoneBox()
+
+        Task.detached(priority: .userInitiated) {
+            let report = await runLiveAcousticWizardTest()
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            if let data = try? encoder.encode(report),
+               let json = String(data: data, encoding: .utf8) {
+                print(json)
+                fflush(stdout)
+            }
+            doneBox.finish(code: report.exitCode)
+        }
+
+        while !doneBox.isDone {
+            RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.05))
+        }
+        Foundation.exit(doneBox.code)
+    }
+
+    public static func runLiveAcousticWizardTest() async -> LiveAcousticWizardReport {
+        let iso = ISO8601DateFormatter().string(from: Date())
+        let auth = AVCaptureDevice.authorizationStatus(for: .audio)
+        if auth != .authorized {
+            return LiveAcousticWizardReport(
+                timestampISO8601: iso, status: "tcc_blocked", exitCode: 2,
+                outputDeviceName: "N/A", outputSampleRate: 0, inputDeviceName: "N/A", inputSampleRate: 0,
+                ambientNoiseRMSDBFS: -120, pinkNoiseMicRMSDBFS: -120, audibleDeltaDB: 0, acousticCouplingVerified: false,
+                sweepPlaybackDurationSec: 0, sweepMicRMSDBFS: -120, sweepMicPeakDBFS: -120,
+                realRoomSNRDB: 0, realRoomCoherence: 0, realRoomPeakHz: 0, realRoomPeakExcessDB: 0,
+                wizardEnteredSelectMic: false, wizardEnvironmentCheckRan: false,
+                wizardFinalState: "tcc_blocked", wizardStatusText: "Microphone TCC not authorized",
+                referenceTrackPlayedSec: 0, referenceTrackMicRMSDBFS: -120, referenceTrackDeltaDB: 0,
+                tapNonZeroBuffers: 0, tapFormatErrorCount: 0, tapOutputPeak: 0,
+                note: "Microphone permission not granted; authorize in System Settings and re-run.",
+                error: nil
+            )
+        }
+
+        let monitor = OutputDeviceMonitor()
+        let outputs = await monitor.listOutputDevices()
+        let inputs = LocalMicDeviceEnumerator.enumerateInputDevices()
+        guard let outDev = outputs.first(where: { $0.isDefault }) ?? outputs.first,
+              let inDev = inputs.first(where: { $0.isDefault }) ?? inputs.first else {
+            return LiveAcousticWizardReport(
+                timestampISO8601: iso, status: "failed", exitCode: 1,
+                outputDeviceName: "N/A", outputSampleRate: 0, inputDeviceName: "N/A", inputSampleRate: 0,
+                ambientNoiseRMSDBFS: -120, pinkNoiseMicRMSDBFS: -120, audibleDeltaDB: 0, acousticCouplingVerified: false,
+                sweepPlaybackDurationSec: 0, sweepMicRMSDBFS: -120, sweepMicPeakDBFS: -120,
+                realRoomSNRDB: 0, realRoomCoherence: 0, realRoomPeakHz: 0, realRoomPeakExcessDB: 0,
+                wizardEnteredSelectMic: false, wizardEnvironmentCheckRan: false,
+                wizardFinalState: "failed", wizardStatusText: "Missing default audio devices",
+                referenceTrackPlayedSec: 0, referenceTrackMicRMSDBFS: -120, referenceTrackDeltaDB: 0,
+                tapNonZeroBuffers: 0, tapFormatErrorCount: 0, tapOutputPeak: 0,
+                note: nil, error: "No default output or input device found."
+            )
+        }
+
+        let mic = LocalMicCapture(descriptor: inDev)
+        let analyzer = DefaultCalibrationAcousticAnalyzer()
+
+        do {
+            try await mic.prepare()
+
+            // Step 1: Quiet ambient baseline (1.0s)
+            fputs("[live-test 1/5] Recording 1.0s ambient noise floor on \(inDev.name)...\n", stderr); fflush(stderr)
+            let ambientBuf = try await mic.record(durationSeconds: 1.0, phase: .noiseCheck)
+            let ambientRMS = SignalQualityGate.rmsDBFS(ambientBuf.samples)
+
+            // Step 2: Start real ProcessTap on physical output device and play audible pink noise (-12 dBFS, 1.8s)
+            fputs("[live-test 2/5] Playing 1.8s -12 dBFS pink noise on \(outDev.name) + recording air path...\n", stderr); fflush(stderr)
+            let dsp = try RealtimeDSPEngine(sampleRate: outDev.sampleRate)
+            let tap = ProcessTapController(dspEngine: dsp)
+            try await tap.start(targetOutputDeviceUID: outDev.uid)
+
+            defer {
+                dsp.stopInjection()
+                tap.emergencyTeardownSync()
+            }
+
+            let effectiveSR = dsp.readTelemetry().sampleRate > 0 ? dsp.readTelemetry().sampleRate : outDev.sampleRate
+            let pinkSamples = SweepGenerator.generatePinkNoiseCheck(
+                durationSeconds: 1.8,
+                sampleRate: effectiveSR,
+                targetRMSDBFS: -12.0
+            )
+            dsp.setABMode(calibratedB: false)
+            dsp.startInjection(samples: pinkSamples, channels: 1, loop: false)
+
+            try await Task.sleep(nanoseconds: 250_000_000)
+            let pinkMicBuf = try await mic.record(durationSeconds: 1.2, phase: .levelCheck)
+            let pinkMicRMS = SignalQualityGate.rmsDBFS(pinkMicBuf.samples)
+            let audibleDelta = pinkMicRMS - ambientRMS
+
+            let activePinkTapPeak = dsp.readRawTelemetry().outputPeak
+            try await Task.sleep(nanoseconds: 450_000_000)
+            dsp.stopInjection()
+
+            // Step 3: Real audible logarithmic sweep playback (20 Hz -> 20 kHz, ~4.45s) + simultaneous mic recording + real deconvolution
+            fputs("[live-test 3/5] Playing 4.45s log sweep (20Hz-20kHz) on \(outDev.name) + recording & deconvolving...\n", stderr); fflush(stderr)
+            let sweepSignal = SweepGenerator.generateCalibrationSweep(
+                config: SweepConfiguration(sampleRate: effectiveSR)
+            ).fullSignal
+            let sweepDurationSec = Double(sweepSignal.count) / effectiveSR
+            dsp.startInjection(samples: sweepSignal, channels: 1, loop: false)
+            let sweepMicBuf = try await mic.record(durationSeconds: sweepDurationSec + 0.35, phase: .recordingCenter)
+            dsp.stopInjection()
+
+            let sweepMicRMS = SignalQualityGate.rmsDBFS(sweepMicBuf.samples)
+            let sweepMicPeak = SignalQualityGate.peakDBFS(sweepMicBuf.samples)
+            let realPoint = analyzer.analyzeSweepCapture(sweepMicBuf, position: .center)
+            let realTarget = analyzer.computeTargetCurve(from: realPoint.curve)
+            let evalGrid = Deconvolver.canonicalFrequencyGrid(count: 128, minHz: 25.0, maxHz: 300.0)
+            var peakHz = 55.0
+            var peakExcess = 0.0
+            for f in evalGrid {
+                let excess = (realPoint.curve.magnitudeDB(at: f) ?? 0.0) - (realTarget.magnitudeDB(at: f) ?? 0.0)
+                if excess > peakExcess {
+                    peakExcess = excess
+                    peakHz = f
+                }
+            }
+
+            // Step 4: Real audible low-frequency reference audition track (A -> B toggle, 3.0s)
+            fputs("[live-test 4/5] Playing 3.0s bass/drum reference audition track (A -> B) on \(outDev.name)...\n", stderr); fflush(stderr)
+            let refTrack = ReferenceTrackSynthesizer.synthesizeAuditionLoop(
+                sampleRate: effectiveSR,
+                durationSeconds: 3.0,
+                channels: 2,
+                targetRMSDBFS: -12.0
+            )
+            let samplePreset = FilterPreset(
+                intensity: .standard,
+                sections: [BiquadSection(frequencyHz: peakHz, gainDB: -6.0, q: 4.0)],
+                makeupGainDB: 0.6
+            )
+            _ = dsp.applyPreset(samplePreset, sampleRate: effectiveSR)
+            dsp.setLoudnessAlign(enabled: true)
+            dsp.setABMode(calibratedB: false)
+            dsp.startInjection(samples: refTrack, channels: 2, loop: false)
+
+            try await Task.sleep(nanoseconds: 300_000_000)
+            let refMicBuf = try await mic.record(durationSeconds: 1.1, phase: .verifyingB)
+            let refMicRMS = SignalQualityGate.rmsDBFS(refMicBuf.samples)
+            let refDelta = refMicRMS - ambientRMS
+
+            // Switch A -> B mid-audition so user hears real DSP transition
+            dsp.setABMode(calibratedB: true)
+            try await Task.sleep(nanoseconds: 800_000_000)
+            let activeRefTapPeak = dsp.readRawTelemetry().outputPeak
+            try await Task.sleep(nanoseconds: 800_000_000)
+            dsp.stopInjection()
+
+            let rawTap = dsp.readRawTelemetry()
+            let peakOutputObserved = max(activePinkTapPeak, max(activeRefTapPeak, rawTap.outputPeak))
+            await tap.stop()
+
+            // Step 5: Real non-snapshot AppViewModel wizard flow verification (bootstrap -> startWizard -> selectMic -> beginEnvironmentCheck)
+            fputs("[live-test 5/5] Running real non-snapshot AppViewModel wizard flow...\n", stderr); fflush(stderr)
+            let vmResult = await runNonSnapshotWizardFlow()
+
+            let tapHealthy = rawTap.nonZeroBuffers > 0 && rawTap.formatErrorCount == 0 && peakOutputObserved > 0.02
+            let couplingOK = max(audibleDelta, refDelta) >= 3.0
+
+            let finalStatus: String
+            let finalExit: Int32
+            let note: String?
+            if !tapHealthy || !vmResult.0 || !vmResult.1 {
+                finalStatus = "failed"
+                finalExit = 1
+                note = "Hardware playback/Tap or non-snapshot AppViewModel wizard transition failed."
+            } else if !couplingOK {
+                finalStatus = "acoustic_coupling_low"
+                finalExit = 2
+                note = "Real audio played cleanly on \(outDev.name) (peak=\(String(format: "%.3f", peakOutputObserved))) and mic recorded \(inDev.name), but acoustic delta was \(String(format: "%.2f", audibleDelta)) dB (< 3.0 dB). Check whether headphones are plugged in or speaker volume is muted/low."
+            } else {
+                finalStatus = "passed"
+                finalExit = 0
+                note = "Verified real audible playback on \(outDev.name), air-path capture on \(inDev.name) (+\(String(format: "%.1f", max(audibleDelta, refDelta))) dB above ambient), real room sweep deconvolution, reference track A/B playback, and non-snapshot AppViewModel wizard flow."
+            }
+
+            return LiveAcousticWizardReport(
+                timestampISO8601: iso,
+                status: finalStatus,
+                exitCode: finalExit,
+                outputDeviceName: outDev.name,
+                outputSampleRate: effectiveSR,
+                inputDeviceName: inDev.name,
+                inputSampleRate: inDev.sampleRate,
+                ambientNoiseRMSDBFS: ambientRMS,
+                pinkNoiseMicRMSDBFS: pinkMicRMS,
+                audibleDeltaDB: audibleDelta,
+                acousticCouplingVerified: couplingOK,
+                sweepPlaybackDurationSec: sweepDurationSec,
+                sweepMicRMSDBFS: sweepMicRMS,
+                sweepMicPeakDBFS: sweepMicPeak,
+                realRoomSNRDB: realPoint.snrDB,
+                realRoomCoherence: realPoint.coherence20To300Hz,
+                realRoomPeakHz: peakHz,
+                realRoomPeakExcessDB: peakExcess,
+                wizardEnteredSelectMic: vmResult.0,
+                wizardEnvironmentCheckRan: vmResult.1,
+                wizardFinalState: vmResult.2,
+                wizardStatusText: vmResult.3,
+                referenceTrackPlayedSec: 3.0,
+                referenceTrackMicRMSDBFS: refMicRMS,
+                referenceTrackDeltaDB: refDelta,
+                tapNonZeroBuffers: rawTap.nonZeroBuffers,
+                tapFormatErrorCount: UInt64(rawTap.formatErrorCount),
+                tapOutputPeak: peakOutputObserved,
+                note: note,
+                error: nil
+            )
+        } catch {
+            return LiveAcousticWizardReport(
+                timestampISO8601: iso, status: "failed", exitCode: 1,
+                outputDeviceName: outDev.name, outputSampleRate: outDev.sampleRate,
+                inputDeviceName: inDev.name, inputSampleRate: inDev.sampleRate,
+                ambientNoiseRMSDBFS: -120, pinkNoiseMicRMSDBFS: -120, audibleDeltaDB: 0, acousticCouplingVerified: false,
+                sweepPlaybackDurationSec: 0, sweepMicRMSDBFS: -120, sweepMicPeakDBFS: -120,
+                realRoomSNRDB: 0, realRoomCoherence: 0, realRoomPeakHz: 0, realRoomPeakExcessDB: 0,
+                wizardEnteredSelectMic: false, wizardEnvironmentCheckRan: false,
+                wizardFinalState: "error", wizardStatusText: error.localizedDescription,
+                referenceTrackPlayedSec: 0, referenceTrackMicRMSDBFS: -120, referenceTrackDeltaDB: 0,
+                tapNonZeroBuffers: 0, tapFormatErrorCount: 0, tapOutputPeak: 0,
+                note: nil, error: error.localizedDescription
+            )
+        }
     }
 
     public static func runAndExit() -> Never {

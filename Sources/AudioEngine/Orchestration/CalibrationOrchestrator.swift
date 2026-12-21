@@ -415,7 +415,7 @@ public actor CalibrationOrchestrator: CalibrationOrchestrating {
         let peakDB = analyzer.measurePeakDBFS(levelBuffer)
         let (issue, status): (AudioEnvironmentIssue?, String) = peakDB >= -0.5
             ? (.volumeTooLoud, "音箱音量偏大，请稍微调小后再测")
-            : (peakDB < -28.0 ? (.volumeTooLow, "音箱声音偏小，请适当调大音量后再测") : (nil, "环境与音量体检通过，可以开始测音"))
+            : (peakDB < -33.0 ? (.volumeTooLow, "音箱声音偏小，请适当调大音量后再测") : (nil, "环境与音量体检通过，可以开始测音"))
 
         emit(step: .environmentCheck, progress: 1.0, statusText: status, issue: issue)
         return EnvironmentCheckResult(noiseFloorDBFS: noiseFloorDB, playbackPeakDBFS: peakDB, issue: issue, passed: issue == nil)

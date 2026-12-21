@@ -363,6 +363,9 @@ struct A3AcousticCalibratorMain {
         if CommandLine.arguments.contains("--serve-lan-mic-selftest") {
             RealSelfTestRunner.runLanMicServerForLiveVerification()
         }
+        if CommandLine.arguments.contains("--run-live-acoustic-wizard-test") {
+            RealSelfTestRunner.runLiveAcousticWizardTestAndExit()
+        }
         MainActor.assumeIsolated {
             let app = NSApplication.shared
             let delegate = A3AppDelegate()

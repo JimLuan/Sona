@@ -129,6 +129,26 @@ fi
 echo "    exit=$L3_SELFTEST_EXIT elapsed=${L3_SELFTEST_ELAPSED}s"
 
 # ------------------------------------------------------------------------
+# (c2) Layer 3c: Real Audible Speaker -> Air -> Mic Loopback & Non-Snapshot Wizard Test
+# ------------------------------------------------------------------------
+echo ""
+echo ">>> [Layer 3c] Running packaged .app --run-live-acoustic-wizard-test (real audible playback + air capture + wizard)..."
+L3_LIVE_JSON="$TMP_DIR/layer3c_live_acoustic.json"
+L3_LIVE_ERR="$TMP_DIR/layer3c_live_acoustic.err"
+L3_LIVE_EXIT=1
+L3_LIVE_ELAPSED="0.000"
+if [[ -x "$APP_BIN" ]]; then
+  T0="$(now_sec)"
+  "$APP_BIN" --run-live-acoustic-wizard-test >"$L3_LIVE_JSON" 2>"$L3_LIVE_ERR"
+  L3_LIVE_EXIT=$?
+  T1="$(now_sec)"
+  L3_LIVE_ELAPSED="$(diff_sec "$T0" "$T1")"
+else
+  echo '{"status":"failed","exitCode":1,"error":"App binary missing"}' > "$L3_LIVE_JSON"
+fi
+echo "    exit=$L3_LIVE_EXIT elapsed=${L3_LIVE_ELAPSED}s"
+
+# ------------------------------------------------------------------------
 # (d) Layer 3b: Packaged .app Multi-State GUI Process Liveness Check
 # ------------------------------------------------------------------------
 echo ""
@@ -213,7 +233,7 @@ python3 - \
   "$L1_EXIT" "$L1_ELAPSED" "$L1_LOG" \
   "$PKG_EXIT" "$PKG_ELAPSED" "$HDI_EXIT" "$HDI_ELAPSED" "$APP_BUNDLE" "$DMG_PATH" \
   "$L2_EXIT" "$L2_ELAPSED" "$L2_JSON" \
-  "$L3_SELFTEST_EXIT" "$L3_SELFTEST_ELAPSED" "$L3_SELFTEST_JSON" "$GUI_RESULTS_TSV" \
+  "$L3_SELFTEST_EXIT" "$L3_SELFTEST_ELAPSED" "$L3_SELFTEST_JSON" "$L3_LIVE_EXIT" "$L3_LIVE_ELAPSED" "$L3_LIVE_JSON" "$GUI_RESULTS_TSV" \
   "$L4_ELAPSED" "$BEFORE_CRASHES_FILE" "$AFTER_CRASHES_FILE" "$UNIFIED_LOG_FILE" \
   << 'PY'
 import json
@@ -227,7 +247,7 @@ from pathlib import Path
     l1_exit, l1_elapsed, l1_log_path,
     pkg_exit, pkg_elapsed, hdi_exit, hdi_elapsed, app_bundle, dmg_path,
     l2_exit, l2_elapsed, l2_json_path,
-    l3_exit, l3_elapsed, l3_json_path, gui_tsv_path,
+    l3_exit, l3_elapsed, l3_json_path, l3_live_exit, l3_live_elapsed, l3_live_json_path, gui_tsv_path,
     l4_elapsed, before_crashes_path, after_crashes_path, unified_log_path
 ) = sys.argv[1:]
 
@@ -236,6 +256,7 @@ pkg_exit = int(pkg_exit)
 hdi_exit = int(hdi_exit)
 l2_exit = int(l2_exit)
 l3_exit = int(l3_exit)
+l3_live_exit = int(l3_live_exit)
 
 # Parse Layer 1 swift test output
 l1_text = Path(l1_log_path).read_text(encoding="utf-8", errors="replace") if Path(l1_log_path).exists() else ""
@@ -294,6 +315,27 @@ elif "BLOCKED_TCC" in l3_items.values() or l3_exit == 2:
 else:
     l3_selftest_status = "PASS"
 
+# Parse Layer 3c real audible loopback + non-snapshot wizard JSON
+l3_live_raw = Path(l3_live_json_path).read_text(encoding="utf-8", errors="replace") if Path(l3_live_json_path).exists() else ""
+l3_live_data = {}
+try:
+    s_i = l3_live_raw.find("{")
+    e_i = l3_live_raw.rfind("}")
+    if s_i != -1 and e_i != -1 and e_i > s_i:
+        l3_live_data = json.loads(l3_live_raw[s_i:e_i + 1])
+    else:
+        l3_live_data = {"status": "failed", "error": "No JSON object in live acoustic test output"}
+except Exception as exc:
+    l3_live_data = {"status": "failed", "error": f"Failed to parse live acoustic JSON: {exc}"}
+
+raw_live_st = str(l3_live_data.get("status", "failed")).lower()
+if raw_live_st == "passed" and l3_live_exit == 0:
+    l3_live_status = "PASS"
+elif raw_live_st in ("tcc_blocked", "acoustic_coupling_low") and l3_live_exit == 2:
+    l3_live_status = "BLOCKED_TCC" if raw_live_st == "tcc_blocked" else "ACOUSTIC_COUPLING_LOW"
+else:
+    l3_live_status = "FAIL"
+
 # Parse Layer 3b GUI liveness
 gui_states = []
 if Path(gui_tsv_path).exists():
@@ -344,6 +386,8 @@ if l2_status != "PASS":
     hard_failures.append("Layer 2 (LAN HTTPS live E2E)")
 if l3_selftest_status == "FAIL":
     hard_failures.append("Layer 3a (packaged .app --run-real-selftest)")
+if l3_live_status == "FAIL":
+    hard_failures.append("Layer 3c (real audible loopback & non-snapshot wizard)")
 if gui_status != "PASS":
     hard_failures.append("Layer 3b (packaged .app GUI liveness)")
 if l4_status != "PASS":
@@ -354,7 +398,7 @@ tcc_blocked_items = [k for k, v in l3_items.items() if v == "BLOCKED_TCC"]
 if hard_failures:
     overall_status = "FAIL"
     final_exit_code = 1
-elif tcc_blocked_items or l3_selftest_status == "BLOCKED_TCC":
+elif tcc_blocked_items or l3_selftest_status == "BLOCKED_TCC" or l3_live_status in ("BLOCKED_TCC", "ACOUSTIC_COUPLING_LOW"):
     overall_status = "BLOCKED_TCC"
     final_exit_code = 2
 else:
@@ -411,6 +455,12 @@ report = {
             "elapsed_sec": float(l3_elapsed),
             "item_statuses": l3_items,
             "raw_report": l3_data,
+        },
+        "layer3c_live_audible_loopback_and_wizard": {
+            "status": l3_live_status,
+            "exit_code": l3_live_exit,
+            "elapsed_sec": float(l3_live_elapsed),
+            "details": l3_live_data,
         },
         "layer3b_gui_liveness": {
             "status": gui_status,
@@ -473,6 +523,7 @@ lines += [
     f"| Build & Package (`package_app.sh` + `hdiutil verify`) | **{pkg_status}** | {pkg_elapsed}s + {hdi_elapsed}s | `.app`={app_exists}, `.dmg`={dmg_exists}, `hdiutil`={hdi_exit} |",
     f"| Layer 2: LAN HTTPS 真实 TLS 端到端 | **{l2_status}** | {l2_elapsed}s | 4 项检查（鉴权/`/status`/>=1MB 校验/断连恢复） |",
     f"| Layer 3a: 打包 `.app --run-real-selftest` | **{l3_selftest_status}** | {l3_elapsed}s | devices={l3_items['devices']}, mic={l3_items['localMicCapture']}, tap={l3_items['processTap']}, lan={l3_items['lanWebMic']}, dsp={l3_items['heterogeneousClosedLoop192kTo48k']} |",
+    f"| Layer 3c: 真播音→空气→真录回 & 真实向导全链路 | **{l3_live_status}** | {l3_live_elapsed}s | 粉红抬升=+{l3_live_data.get('audibleDeltaDB', 0):.1f}dB, 参考曲抬升=+{l3_live_data.get('referenceTrackDeltaDB', 0):.1f}dB, 实测房间SNR={l3_live_data.get('realRoomSNRDB', 0):.1f}dB, 向导={l3_live_data.get('wizardStatusText', 'N/A')} |",
     f"| Layer 3b: 打包 `.app` 5 态 GUI 存活校验 | **{gui_status}** | {sum(s['elapsed_sec'] for s in gui_states):.3f}s | {sum(1 for s in gui_states if s['status']=='PASS')}/{len(gui_states)} 状态存活并干净退出 |",
     f"| Layer 4: 崩溃看门狗 & Unified Log 审计 | **{l4_status}** | {l4_elapsed}s | 新增崩溃={len(new_crashes)}, 日志违规={total_log_violations}（扫描 {len(log_lines)} 行） |",
     "",
