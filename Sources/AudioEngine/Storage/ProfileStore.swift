@@ -1,0 +1,83 @@
+import AcousticDSP
+import Foundation
+
+/// Persists calibration profiles and speaker UID bindings under the unified com.a3acoustic.calibrator identity.
+public final class ProfileStore: ProfileStoring, Sendable {
+    public enum DefaultsKey {
+        public static let boundDeviceUID = "com.a3acoustic.calibrator.boundDeviceUID"
+        public static let boundDeviceName = "com.a3acoustic.calibrator.boundDeviceName"
+        public static let autoEnableOnConnect = "com.a3acoustic.calibrator.autoEnableOnConnect"
+        public static let selectedIntensity = "com.a3acoustic.calibrator.selectedIntensity"
+        public static let loudnessAlignEnabled = "com.a3acoustic.calibrator.loudnessAlignEnabled"
+    }
+
+    public let baseDirectoryURL: URL
+    public let profileFileURL: URL
+    public let userDefaultsSuiteName: String
+
+    public init(
+        baseDirectoryURL: URL? = nil,
+        userDefaultsSuiteName: String = AudioEngineConstants.bundleIdentifier
+    ) {
+        let resolvedDir: URL
+        if let customDir = baseDirectoryURL {
+            resolvedDir = customDir
+        } else {
+            let appSupport = FileManager.default.urls(
+                for: .applicationSupportDirectory,
+                in: .userDomainMask
+            ).first ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            resolvedDir = appSupport.appendingPathComponent(
+                AudioEngineConstants.appSupportFolderName,
+                isDirectory: true
+            )
+        }
+        self.baseDirectoryURL = resolvedDir
+        self.profileFileURL = resolvedDir.appendingPathComponent("calibration-profile.json")
+        self.userDefaultsSuiteName = userDefaultsSuiteName
+    }
+
+    public func loadProfile() throws -> CalibrationProfile? {
+        guard FileManager.default.fileExists(atPath: profileFileURL.path) else {
+            return nil
+        }
+        let data = try Data(contentsOf: profileFileURL)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try decoder.decode(CalibrationProfile.self, from: data)
+    }
+
+    public func saveProfile(_ profile: CalibrationProfile) throws {
+        try FileManager.default.createDirectory(
+            at: baseDirectoryURL,
+            withIntermediateDirectories: true
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(profile)
+        try data.write(to: profileFileURL, options: .atomic)
+
+        if let defaults = UserDefaults(suiteName: userDefaultsSuiteName) {
+            defaults.set(profile.deviceBinding.deviceUID, forKey: DefaultsKey.boundDeviceUID)
+            defaults.set(profile.deviceBinding.deviceName, forKey: DefaultsKey.boundDeviceName)
+            defaults.set(profile.deviceBinding.autoEnableOnConnect, forKey: DefaultsKey.autoEnableOnConnect)
+            defaults.set(profile.selectedIntensity.rawValue, forKey: DefaultsKey.selectedIntensity)
+            defaults.set(profile.loudnessAlignEnabled, forKey: DefaultsKey.loudnessAlignEnabled)
+        }
+    }
+
+    public func clearAllData() throws {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: profileFileURL.path) {
+            try fm.removeItem(at: profileFileURL)
+        }
+        if fm.fileExists(atPath: baseDirectoryURL.path) {
+            try fm.removeItem(at: baseDirectoryURL)
+        }
+        if let defaults = UserDefaults(suiteName: userDefaultsSuiteName) {
+            defaults.removePersistentDomain(forName: userDefaultsSuiteName)
+            defaults.synchronize()
+        }
+    }
+}
