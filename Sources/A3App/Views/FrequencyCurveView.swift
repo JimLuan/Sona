@@ -1,6 +1,88 @@
 import AcousticDSP
 import SwiftUI
 
+/// Relative dB normalization & adaptive Y-axis scaling for full-band room response plots.
+public struct FrequencyCurvePlotScale: Sendable, Equatable {
+    public let referenceDB: Double
+    public let minDB: Double
+    public let maxDB: Double
+
+    public static func compute(
+        beforeCurve: FrequencyResponseCurve,
+        afterCurve: FrequencyResponseCurve,
+        minimumHalfSpanDB: Double = 12.0
+    ) -> FrequencyCurvePlotScale {
+        let refDB = midbandReferenceDB(of: beforeCurve) ?? 0.0
+
+        var normalizedValues: [Double] = []
+        let sampleCount = 96
+        let minFreq = 20.0
+        let maxFreq = 20_000.0
+        for i in 0..<sampleCount {
+            let f = minFreq * pow(maxFreq / minFreq, Double(i) / Double(sampleCount - 1))
+            guard f >= 35.0 && f <= 16_000.0 else { continue }
+            if let a = beforeCurve.magnitudeDB(at: f), a.isFinite {
+                let normA = a - refDB
+                if normA >= -36.0 && normA <= 30.0 {
+                    normalizedValues.append(normA)
+                }
+                if let bRaw = afterCurve.magnitudeDB(at: f), bRaw.isFinite {
+                    let b = sanitizeAfterDB(bRaw, beforeDB: a, frequencyHz: f)
+                    let normB = b - refDB
+                    if normB >= -36.0 && normB <= 30.0 {
+                        normalizedValues.append(normB)
+                    }
+                }
+            }
+        }
+
+        guard !normalizedValues.isEmpty else {
+            return FrequencyCurvePlotScale(referenceDB: refDB, minDB: -minimumHalfSpanDB, maxDB: minimumHalfSpanDB)
+        }
+        let sorted = normalizedValues.sorted()
+        let p05 = sorted[max(0, Int(Double(sorted.count - 1) * 0.05))]
+        let p95 = sorted[min(sorted.count - 1, Int(Double(sorted.count - 1) * 0.95))]
+        let maxPeak = sorted.last ?? 0.0
+        let rawMax = max(minimumHalfSpanDB, ceil((max(p95, min(maxPeak, 24.0)) + 3.0) / 3.0) * 3.0)
+        let rawMin = min(-minimumHalfSpanDB, floor((max(p05, -27.0) - 3.0) / 3.0) * 3.0)
+        return FrequencyCurvePlotScale(
+            referenceDB: refDB,
+            minDB: max(-30.0, rawMin),
+            maxDB: min(27.0, rawMax)
+        )
+    }
+
+    public func normalizedDB(_ rawDB: Double) -> Double {
+        rawDB - referenceDB
+    }
+
+    /// Protects legacy saved profiles whose high-frequency deep nulls caused H_B_est spikes.
+    public static func sanitizeAfterDB(_ rawAfterDB: Double, beforeDB: Double, frequencyHz: Double) -> Double {
+        guard rawAfterDB.isFinite else { return beforeDB }
+        let delta = rawAfterDB - beforeDB
+        if frequencyHz > 400.0 && abs(delta) > 15.0 {
+            return beforeDB
+        }
+        if abs(delta) > 24.0 {
+            return beforeDB + max(-24.0, min(18.0, delta))
+        }
+        return rawAfterDB
+    }
+
+    public static func midbandReferenceDB(of curve: FrequencyResponseCurve) -> Double? {
+        let midVals = zip(curve.frequenciesHz, curve.magnitudesDB)
+            .filter { $0.0 >= 300.0 && $0.0 <= 2_000.0 && $0.1.isFinite }
+            .map(\.1)
+            .sorted()
+        if !midVals.isEmpty {
+            return midVals[midVals.count / 2]
+        }
+        let allVals = curve.magnitudesDB.filter(\.isFinite).sorted()
+        guard !allVals.isEmpty else { return nil }
+        return allVals[allVals.count / 2]
+    }
+}
+
 /// Pure SwiftUI Canvas dual-curve visualizer (before vs measured after) with zero jargon in main mode.
 public struct FrequencyCurveView: View {
     public let beforeCurve: FrequencyResponseCurve
@@ -61,8 +143,11 @@ public struct FrequencyCurveView: View {
 
         let minFreq = 20.0
         let maxFreq = 20_000.0
-        let minDB = -8.0
-        let maxDB = 11.0
+        let scale = FrequencyCurvePlotScale.compute(
+            beforeCurve: beforeCurve,
+            afterCurve: afterCurve,
+            minimumHalfSpanDB: 12.0
+        )
 
         func xPos(for freq: Double) -> CGFloat {
             let clamped = max(minFreq, min(maxFreq, freq))
@@ -70,13 +155,13 @@ public struct FrequencyCurveView: View {
             return plotRect.minX + CGFloat(t) * plotRect.width
         }
 
-        func yPos(for db: Double) -> CGFloat {
-            let clamped = max(minDB, min(maxDB, db))
-            let t = (clamped - minDB) / (maxDB - minDB)
+        func yPos(for normalizedDB: Double) -> CGFloat {
+            let clamped = max(scale.minDB, min(scale.maxDB, normalizedDB))
+            let t = (clamped - scale.minDB) / max(1e-6, scale.maxDB - scale.minDB)
             return plotRect.maxY - CGFloat(t) * plotRect.height
         }
 
-        // Subtle baseline & 300 Hz visual transition divider
+        // Subtle 0 dB reference baseline & 300 Hz visual transition divider
         let zeroY = yPos(for: 0.0)
         var zeroPath = Path()
         zeroPath.move(to: CGPoint(x: plotRect.minX, y: zeroY))
@@ -97,7 +182,7 @@ public struct FrequencyCurveView: View {
             style: StrokeStyle(lineWidth: 0.75, dash: [2, 4])
         )
 
-        let sampleCount = 96
+        let sampleCount = 128
         var pointsA: [CGPoint] = []
         var pointsB: [CGPoint] = []
         var freqs: [Double] = []
@@ -108,8 +193,14 @@ public struct FrequencyCurveView: View {
         for i in 0..<sampleCount {
             let ratio = Double(i) / Double(sampleCount - 1)
             let freq = minFreq * pow(maxFreq / minFreq, ratio)
-            let dbA = beforeCurve.magnitudeDB(at: freq) ?? 0.0
-            let dbB = afterCurve.magnitudeDB(at: freq) ?? 0.0
+            let rawA = beforeCurve.magnitudeDB(at: freq) ?? scale.referenceDB
+            let rawB = FrequencyCurvePlotScale.sanitizeAfterDB(
+                afterCurve.magnitudeDB(at: freq) ?? rawA,
+                beforeDB: rawA,
+                frequencyHz: freq
+            )
+            let dbA = scale.normalizedDB(rawA)
+            let dbB = scale.normalizedDB(rawB)
             freqs.append(freq)
             pointsA.append(CGPoint(x: xPos(for: freq), y: yPos(for: dbA)))
             pointsB.append(CGPoint(x: xPos(for: freq), y: yPos(for: dbB)))
@@ -213,11 +304,18 @@ public struct ProCurveDetailsView: View {
     }
 
     public var body: some View {
+        let scale = FrequencyCurvePlotScale.compute(
+            beforeCurve: report.H_A_avg,
+            afterCurve: report.H_B_est,
+            minimumHalfSpanDB: 12.0
+        )
+        let spanLabel = String(format: "%.0f / %+.0f dB", scale.minDB, scale.maxDB)
+
         VStack(alignment: .leading, spacing: 12) {
-            // Full log-axis + dB grid chart
+            // Full log-axis + relative dB grid chart
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("完整对数频响（20 Hz – 20 kHz / ±12 dB）")
+                    Text("完整对数频响（20 Hz – 20 kHz / 相对中频 \(spanLabel)）")
                         .font(DesignTokens.fontCaptionMedium)
                         .foregroundStyle(DesignTokens.textSecondary)
                     Spacer()
@@ -228,9 +326,9 @@ public struct ProCurveDetailsView: View {
                 }
 
                 Canvas { context, size in
-                    drawProGridAndCurves(in: &context, size: size)
+                    drawProGridAndCurves(in: &context, size: size, scale: scale)
                 }
-                .frame(height: 120)
+                .frame(height: 136)
                 .background(
                     RoundedRectangle(cornerRadius: DesignTokens.smallCornerRadius, style: .continuous)
                         .fill(DesignTokens.surfaceControl.opacity(0.5))
@@ -322,42 +420,49 @@ public struct ProCurveDetailsView: View {
         )
     }
 
-    private func drawProGridAndCurves(in context: inout GraphicsContext, size: CGSize) {
+    private func drawProGridAndCurves(in context: inout GraphicsContext, size: CGSize, scale: FrequencyCurvePlotScale) {
         let leftMargin: CGFloat = 34
         let rect = CGRect(x: leftMargin, y: 8, width: max(1, size.width - leftMargin - 8), height: max(1, size.height - 16))
         let minFreq = 20.0
         let maxFreq = 20_000.0
-        let minDB = -12.0
-        let maxDB = 12.0
 
         func xPos(_ f: Double) -> CGFloat {
             let t = (log10(max(minFreq, min(maxFreq, f))) - log10(minFreq)) / (log10(maxFreq) - log10(minFreq))
             return rect.minX + CGFloat(t) * rect.width
         }
 
-        func yPos(_ db: Double) -> CGFloat {
-            let t = (max(minDB, min(maxDB, db)) - minDB) / (maxDB - minDB)
+        func yPos(_ normalizedDB: Double) -> CGFloat {
+            let t = (max(scale.minDB, min(scale.maxDB, normalizedDB)) - scale.minDB) / max(1e-6, scale.maxDB - scale.minDB)
             return rect.maxY - CGFloat(t) * rect.height
         }
 
-        for db in [-12.0, -6.0, 0.0, 6.0, 12.0] {
+        let ticks = [scale.minDB, scale.minDB * 0.5, 0.0, scale.maxDB * 0.5, scale.maxDB]
+        for db in ticks {
             let y = yPos(db)
             var line = Path()
             line.move(to: CGPoint(x: rect.minX, y: y))
             line.addLine(to: CGPoint(x: rect.maxX, y: y))
-            context.stroke(line, with: .color(DesignTokens.strokeSubtle), lineWidth: db == 0 ? 1.0 : 0.5)
+            context.stroke(line, with: .color(DesignTokens.strokeSubtle), lineWidth: abs(db) < 0.01 ? 1.0 : 0.5)
             let label = Text(String(format: "%+.0f", db))
                 .font(.system(size: 9.5).monospacedDigit())
                 .foregroundStyle(DesignTokens.textSecondary)
             context.draw(label, at: CGPoint(x: 16, y: y))
         }
 
-        func curvePath(_ curve: FrequencyResponseCurve) -> Path {
+        func curvePath(_ curve: FrequencyResponseCurve, sanitizeAgainst before: FrequencyResponseCurve? = nil) -> Path {
             var p = Path()
-            let n = 80
+            let n = 128
             for i in 0..<n {
                 let f = minFreq * pow(maxFreq / minFreq, Double(i) / Double(n - 1))
-                let pt = CGPoint(x: xPos(f), y: yPos(curve.magnitudeDB(at: f) ?? 0))
+                let raw = curve.magnitudeDB(at: f) ?? scale.referenceDB
+                let adjusted: Double
+                if let before {
+                    let bRef = before.magnitudeDB(at: f) ?? scale.referenceDB
+                    adjusted = FrequencyCurvePlotScale.sanitizeAfterDB(raw, beforeDB: bRef, frequencyHz: f)
+                } else {
+                    adjusted = raw
+                }
+                let pt = CGPoint(x: xPos(f), y: yPos(scale.normalizedDB(adjusted)))
                 if i == 0 { p.move(to: pt) } else { p.addLine(to: pt) }
             }
             return p
@@ -374,7 +479,7 @@ public struct ProCurveDetailsView: View {
             lineWidth: 1.5
         )
         context.stroke(
-            curvePath(report.H_B_est),
+            curvePath(report.H_B_est, sanitizeAgainst: report.H_A_avg),
             with: .color(DesignTokens.accentCalibrated),
             lineWidth: 2.0
         )

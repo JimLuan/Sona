@@ -175,25 +175,54 @@ public enum ClosedLoopRefiner {
     // MARK: - Pure Math Building Blocks
 
     /// H_B_est(f) = H_A_avg(f) + (H_B_center(f) - H_A_center(f))
+    /// Guards against deep-null noise-floor subtraction artifacts (e.g., -144 dB vs -26 dB -> +118 dB).
     public static func projectToSpatialAverage(
         H_A_avg: FrequencyResponseCurve,
         H_A_center: FrequencyResponseCurve,
         H_B_center: FrequencyResponseCurve
     ) -> FrequencyResponseCurve {
         let freqs = H_A_avg.frequenciesHz
+        let refDB = midbandReferenceDB(of: H_A_center) ?? midbandReferenceDB(of: H_A_avg) ?? 0.0
+        let deepNullFloorDB = refDB - 45.0
+
         var mags = [Double](repeating: 0.0, count: freqs.count)
         for i in 0..<freqs.count {
             let f = freqs[i]
             let aAvg = H_A_avg.magnitudesDB[i]
             let aCenter = H_A_center.magnitudeDB(at: f) ?? aAvg
             let bCenter = H_B_center.magnitudeDB(at: f) ?? aCenter
-            mags[i] = aAvg + (bCenter - aCenter)
+
+            let delta: Double
+            if !aCenter.isFinite || !bCenter.isFinite || aCenter < deepNullFloorDB || bCenter < deepNullFloorDB {
+                delta = 0.0
+            } else {
+                let rawDelta = bCenter - aCenter
+                if f > 400.0 && abs(rawDelta) > 12.0 {
+                    delta = max(-6.0, min(6.0, rawDelta))
+                } else {
+                    delta = max(-24.0, min(18.0, rawDelta))
+                }
+            }
+            mags[i] = aAvg + delta
         }
         return FrequencyResponseCurve(
             frequenciesHz: freqs,
             magnitudesDB: mags,
             sampleRate: H_A_avg.sampleRate
         )
+    }
+
+    private static func midbandReferenceDB(of curve: FrequencyResponseCurve) -> Double? {
+        let midVals = zip(curve.frequenciesHz, curve.magnitudesDB)
+            .filter { $0.0 >= 300.0 && $0.0 <= 2_000.0 && $0.1.isFinite }
+            .map(\.1)
+            .sorted()
+        if !midVals.isEmpty {
+            return midVals[midVals.count / 2]
+        }
+        let allVals = curve.magnitudesDB.filter(\.isFinite).sorted()
+        guard !allVals.isEmpty else { return nil }
+        return allVals[allVals.count / 2]
     }
 
     /// Single damped residual update step (alpha = 0.65).
