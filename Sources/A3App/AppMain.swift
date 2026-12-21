@@ -199,9 +199,72 @@ public struct RootContentView: View {
     }
 }
 
+/// Production dependency assembly for A3App.
+/// Normal launches wire concrete `AudioEngine` implementations; deterministic `--snapshot-state`
+/// launches intentionally bypass hardware taps, servers, and storage so UI snapshots remain pure.
+public enum A3AppDependencyAssembly {
+    @MainActor
+    public static func makeViewModel(
+        launchConfig: SnapshotLaunchConfig = .parse(),
+        profileBaseDirectoryURL: URL? = nil,
+        cleanUninstaller: CleanUninstaller? = nil
+    ) -> AppViewModel {
+        if launchConfig.state != nil {
+            return AppViewModel(launchConfig: launchConfig)
+        }
+
+        let dspEngine = try? RealtimeDSPEngine()
+        let tapController = dspEngine.map { ProcessTapController(dspEngine: $0) }
+        let deviceMonitor = OutputDeviceMonitor()
+        let lanMicServer = LanWebMicServer()
+        let profileStore = ProfileStore(baseDirectoryURL: profileBaseDirectoryURL)
+        let orchestrator = dspEngine.map {
+            CalibrationOrchestrator(
+                dspController: $0,
+                tapController: tapController,
+                profileStore: profileStore
+            )
+        }
+        let uninstaller = cleanUninstaller ?? CleanUninstaller()
+        let captureFactory: @Sendable (MicSourceKind, AudioDeviceDescriptor?) -> any AudioCaptureProvider = { kind, descriptor in
+            switch kind {
+            case .lanPhoneWeb:
+                return LanWebMicCaptureProvider(session: lanMicServer)
+            case .continuityCamera, .usbMeasurement, .builtInMac:
+                if let descriptor {
+                    return LocalMicCapture(descriptor: descriptor)
+                }
+                return LocalMicCapture(
+                    deviceID: 0,
+                    deviceUID: "",
+                    displayName: kind.displayName,
+                    sourceKind: kind
+                )
+            }
+        }
+
+        return AppViewModel(
+            dspController: dspEngine,
+            tapController: tapController,
+            deviceMonitor: deviceMonitor,
+            lanMicProvider: lanMicServer,
+            profileStore: profileStore,
+            orchestrator: orchestrator,
+            captureProviderFactory: captureFactory,
+            cleanUninstaller: uninstaller,
+            launchConfig: launchConfig
+        )
+    }
+}
+
 @MainActor
 final class A3AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    let viewModel = AppViewModel(launchConfig: .parse())
+    let viewModel: AppViewModel
+
+    init(launchConfig: SnapshotLaunchConfig = .parse()) {
+        self.viewModel = A3AppDependencyAssembly.makeViewModel(launchConfig: launchConfig)
+        super.init()
+    }
     private var mainWindow: NSWindow?
     private var menuBarController: MenuBarController?
     private var sigtermSource: DispatchSourceSignal?
@@ -343,20 +406,39 @@ extension AppViewModel {
     }
 
     public func performFullUninstall(recycleAppBundle: Bool = true) async {
-        await restoreOriginalSound()
+        stopReferenceTrackIfNeeded()
+        await lanMicProvider?.stopSession()
         if launchAtLogin { setLaunchAtLogin(false) }
-        try? profileStore?.clearAllData()
+
+        if launchConfig.state == nil,
+           let cleanUninstaller,
+           let tapController,
+           let dspController,
+           let profileStore {
+            _ = try? await cleanUninstaller.performFullUninstallCleanup(
+                tapController: tapController,
+                dspEngine: dspController,
+                profileStore: profileStore
+            )
+            isCalibratedB = false
+        } else {
+            await restoreOriginalSound()
+            try? profileStore?.clearAllData()
+            if launchConfig.state == nil {
+                UserDefaults(suiteName: A3Constants.bundleIdentifier)?.removePersistentDomain(forName: A3Constants.bundleIdentifier)
+                let fm = FileManager.default
+                if let dir = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+                    try? fm.removeItem(at: dir.appendingPathComponent(A3Constants.appSupportFolderName, isDirectory: true))
+                }
+                if let dir = fm.urls(for: .cachesDirectory, in: .userDomainMask).first {
+                    try? fm.removeItem(at: dir.appendingPathComponent(A3Constants.bundleIdentifier, isDirectory: true))
+                }
+            }
+        }
+
         activeProfile = nil
-        UserDefaults(suiteName: A3Constants.bundleIdentifier)?.removePersistentDomain(forName: A3Constants.bundleIdentifier)
-        let fm = FileManager.default
-        if let dir = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
-            try? fm.removeItem(at: dir.appendingPathComponent(A3Constants.appSupportFolderName, isDirectory: true))
-        }
-        if let dir = fm.urls(for: .cachesDirectory, in: .userDomainMask).first {
-            try? fm.removeItem(at: dir.appendingPathComponent(A3Constants.bundleIdentifier, isDirectory: true))
-        }
         appState = .emptyUncalibrated
-        guard recycleAppBundle else {
+        guard recycleAppBundle, launchConfig.state == nil else {
             uninstallStatusMessage = "所有校准配置与缓存已彻底清理，已恢复系统原声。"
             return
         }

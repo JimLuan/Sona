@@ -44,13 +44,14 @@ public final class AppViewModel: ObservableObject {
     @Published public var detectedPeakCount: Int = 2
     @Published public var uninstallStatusMessage: String?
 
-    private let dspController: (any RealtimeDSPControlling)?
-    private let tapController: (any ProcessTapControlling)?
-    private let deviceMonitor: (any OutputDeviceMonitoring)?
-    private let lanMicProvider: (any LanMicSessionProviding)?
+    let dspController: (any RealtimeDSPControlling)?
+    let tapController: (any ProcessTapControlling)?
+    let deviceMonitor: (any OutputDeviceMonitoring)?
+    let lanMicProvider: (any LanMicSessionProviding)?
     let profileStore: (any ProfileStoring)?
-    private let orchestrator: (any CalibrationOrchestrating)?
-    private let captureProviderFactory: (@Sendable (MicSourceKind, AudioDeviceDescriptor?) -> any AudioCaptureProvider)?
+    let orchestrator: (any CalibrationOrchestrating)?
+    let captureProviderFactory: (@Sendable (MicSourceKind, AudioDeviceDescriptor?) -> any AudioCaptureProvider)?
+    let cleanUninstaller: CleanUninstaller?
 
     private var deviceMonitorTask: Task<Void, Never>?
     public let launchConfig: SnapshotLaunchConfig
@@ -63,6 +64,7 @@ public final class AppViewModel: ObservableObject {
         profileStore: (any ProfileStoring)? = nil,
         orchestrator: (any CalibrationOrchestrating)? = nil,
         captureProviderFactory: (@Sendable (MicSourceKind, AudioDeviceDescriptor?) -> any AudioCaptureProvider)? = nil,
+        cleanUninstaller: CleanUninstaller? = nil,
         launchConfig: SnapshotLaunchConfig = .parse(),
         audioCaptureGranted: Bool = false,
         microphoneGranted: Bool = false
@@ -74,6 +76,7 @@ public final class AppViewModel: ObservableObject {
         self.profileStore = profileStore
         self.orchestrator = orchestrator
         self.captureProviderFactory = captureProviderFactory
+        self.cleanUninstaller = cleanUninstaller
         self.launchConfig = launchConfig
         self.audioCaptureGranted = audioCaptureGranted
         self.microphoneGranted = microphoneGranted
