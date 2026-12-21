@@ -1,13 +1,13 @@
 import AcousticDSP
 import AudioToolbox
-@preconcurrency import AVFoundation
+import AVFoundation
 import CoreAudio
 import Foundation
 
-/// Errors thrown by local CoreAudio / AVAudioEngine microphone capture.
-public enum LocalMicCaptureError: Error, LocalizedError, Sendable, Equatable {
-    case invalidDuration(Double)
-    case deviceNotFound(String)
+/// Errors thrown by `LocalMicCapture` when binding or recording from macOS input devices.
+public enum LocalMicCaptureError: Error, LocalizedError, Sendable {
+    case deviceNotFound(uid: String)
+    case microphonePermissionDenied
     case failedToBindInputDevice(OSStatus)
     case engineStartFailed(String)
     case invalidInputFormat
@@ -16,13 +16,20 @@ public enum LocalMicCaptureError: Error, LocalizedError, Sendable, Equatable {
 
     public var errorDescription: String? {
         switch self {
-        case .invalidDuration(let seconds): return "录音时长无效（\(seconds) 秒）"
-        case .deviceNotFound(let uid): return "未找到指定的麦克风设备（\(uid)）"
-        case .failedToBindInputDevice(let status): return "无法绑定麦克风输入设备（OSStatus: \(status)）"
-        case .engineStartFailed(let reason): return "麦克风录音引擎启动失败：\(reason)"
-        case .invalidInputFormat: return "麦克风输入流格式无效"
-        case .captureTimedOut: return "麦克风录音超时，请检查麦克风权限与连接状态"
-        case .cancelled: return "麦克风录音已取消"
+        case .deviceNotFound(let uid):
+            return "未找到指定的麦克风设备（\(uid.isEmpty ? "系统默认麦克风" : uid)）"
+        case .microphonePermissionDenied:
+            return "尚未开启麦克风权限，请在“系统设置 → 隐私与安全性 → 麦克风”中允许本应用，或改用手机扫码收音"
+        case .failedToBindInputDevice(let status):
+            return "无法绑定麦克风输入设备（OSStatus: \(status)）"
+        case .engineStartFailed(let reason):
+            return "麦克风录音启动失败：\(reason)"
+        case .invalidInputFormat:
+            return "麦克风输入流格式无效"
+        case .captureTimedOut:
+            return "麦克风录音超时，请检查麦克风权限与连接状态"
+        case .cancelled:
+            return "麦克风录音已取消"
         }
     }
 }
@@ -93,6 +100,10 @@ public enum LocalMicDeviceEnumerator {
         enumerateInputDevices().first { $0.uid == uid }
     }
 
+    public static func defaultInputDevice() -> AudioDeviceDescriptor? {
+        enumerateInputDevices().first { $0.isDefault } ?? enumerateInputDevices().first
+    }
+
     private static func allDeviceIDs() -> [AudioDeviceID] {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
@@ -100,11 +111,19 @@ public enum LocalMicDeviceEnumerator {
             mElement: kAudioObjectPropertyElementMain
         )
         var dataSize: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &dataSize) == noErr,
-              dataSize > 0
-        else { return [] }
-        var ids = [AudioDeviceID](repeating: 0, count: Int(dataSize) / MemoryLayout<AudioDeviceID>.size)
-        return AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &dataSize, &ids) == noErr ? ids : []
+        guard AudioObjectGetPropertyDataSize(
+            AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &dataSize
+        ) == noErr, dataSize > 0 else {
+            return []
+        }
+        let count = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
+        var ids = [AudioDeviceID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &dataSize, &ids
+        ) == noErr else {
+            return []
+        }
+        return ids
     }
 
     private static func defaultInputDeviceID() -> AudioDeviceID {
@@ -113,10 +132,14 @@ public enum LocalMicDeviceEnumerator {
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        var deviceID: AudioDeviceID = kAudioObjectUnknown
-        var dataSize = UInt32(MemoryLayout<AudioDeviceID>.size)
-        let status = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &dataSize, &deviceID)
-        return status == noErr ? deviceID : kAudioObjectUnknown
+        var deviceID: AudioDeviceID = 0
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &deviceID
+        ) == noErr else {
+            return 0
+        }
+        return deviceID
     }
 
     private static func channelCount(for deviceID: AudioDeviceID, scope: AudioObjectPropertyScope) -> Int {
@@ -126,11 +149,20 @@ public enum LocalMicDeviceEnumerator {
             mElement: kAudioObjectPropertyElementMain
         )
         var dataSize: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(deviceID, &address, 0, nil, &dataSize) == noErr, dataSize > 0 else { return 0 }
-        let rawBuffer = UnsafeMutableRawPointer.allocate(byteCount: Int(dataSize), alignment: MemoryLayout<AudioBufferList>.alignment)
-        defer { rawBuffer.deallocate() }
-        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &dataSize, rawBuffer) == noErr else { return 0 }
-        let buffers = UnsafeMutableAudioBufferListPointer(rawBuffer.bindMemory(to: AudioBufferList.self, capacity: 1))
+        guard AudioObjectGetPropertyDataSize(deviceID, &address, 0, nil, &dataSize) == noErr,
+              dataSize >= UInt32(MemoryLayout<AudioBufferList>.size) else {
+            return 0
+        }
+        let raw = UnsafeMutableRawPointer.allocate(
+            byteCount: Int(dataSize),
+            alignment: MemoryLayout<AudioBufferList>.alignment
+        )
+        defer { raw.deallocate() }
+        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &dataSize, raw) == noErr else {
+            return 0
+        }
+        let abl = raw.assumingMemoryBound(to: AudioBufferList.self)
+        let buffers = UnsafeMutableAudioBufferListPointer(abl)
         return buffers.reduce(0) { $0 + Int($1.mNumberChannels) }
     }
 
@@ -141,10 +173,11 @@ public enum LocalMicDeviceEnumerator {
             mElement: kAudioObjectPropertyElementMain
         )
         var cfStr: Unmanaged<CFString>?
-        var dataSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &dataSize, &cfStr) == noErr,
-              let value = cfStr?.takeRetainedValue()
-        else { return nil }
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &cfStr) == noErr,
+              let value = cfStr?.takeRetainedValue() else {
+            return nil
+        }
         return value as String
     }
 
@@ -155,8 +188,12 @@ public enum LocalMicDeviceEnumerator {
             mElement: kAudioObjectPropertyElementMain
         )
         var rate: Float64 = 0
-        var dataSize = UInt32(MemoryLayout<Float64>.size)
-        return AudioObjectGetPropertyData(deviceID, &address, 0, nil, &dataSize, &rate) == noErr && rate > 0 ? rate : nil
+        var size = UInt32(MemoryLayout<Float64>.size)
+        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &rate) == noErr,
+              rate > 0 else {
+            return nil
+        }
+        return rate
     }
 
     private static func transportType(for deviceID: AudioDeviceID) -> UInt32? {
@@ -165,42 +202,44 @@ public enum LocalMicDeviceEnumerator {
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        var value: UInt32 = 0
-        var dataSize = UInt32(MemoryLayout<UInt32>.size)
-        return AudioObjectGetPropertyData(deviceID, &address, 0, nil, &dataSize, &value) == noErr ? value : nil
+        var transport: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &transport) == noErr else {
+            return nil
+        }
+        return transport
     }
 }
 
-/// Captures raw Float32 PCM from a local macOS CoreAudio input device
-/// (iPhone Continuity mic, USB measurement mic, or Built-in Mac mic).
+/// Pure-input CoreAudio AudioQueue microphone capture provider.
+///
+/// Completely decoupled from AVAudioEngine and from the system default output device clock:
+/// even when the output DAC runs at 192 kHz while the built-in MacBook Air microphone runs at
+/// 48 kHz mono, AudioQueueNewInputWithDispatchQueue binds strictly to the input device UID
+/// at the microphone's own native sample rate and delivers Float32 mono PCM without ever
+/// triggering AVAudioEngineGraph format mismatch errors (-10868 / -10877).
 public final class LocalMicCapture: AudioCaptureProvider, @unchecked Sendable {
     public let sourceKind: MicSourceKind
-    public let displayName: String
-    public let deviceID: AudioDeviceID
-    public let deviceUID: String
-
-    /// Indicates whether DSP deconvolution should apply the conservative
-    /// built-in Mac low-frequency rolloff compensation curve.
     public var requiresLowFrequencyCompensation: Bool {
-        sourceKind.requiresBuiltInCompensation
+        sourceKind == .builtInMac
     }
+    public let displayName: String
+    public let deviceUID: String
+    public let deviceID: AudioDeviceID
 
-    private let lock = NSLock()
-    private var engine: AVAudioEngine?
-    private var isPrepared: Bool = false
-    private var isTapInstalled: Bool = false
+    private let stateLock = NSLock()
+    private let callbackQueue = DispatchQueue(label: "com.a3calibrator.localmic.audioqueue.callback", qos: .userInteractive)
+    private let teardownQueue = DispatchQueue(label: "com.a3calibrator.localmic.audioqueue.teardown", qos: .userInitiated)
+
+    private var resolvedDevice: AudioDeviceDescriptor?
     private var latestLevelDBFS: Double = -120.0
-    private var recordedSamples: [Float] = []
-    private var targetSampleCount: Int = 0
-    private var recordingContinuation: CheckedContinuation<([Float], Double), Error>?
-    private var capturedSampleRate: Double = 48_000.0
-    private var timeoutWorkItem: DispatchWorkItem?
+    private var activeSession: ActiveAudioQueueSession?
 
     public init(descriptor: AudioDeviceDescriptor) {
         self.deviceID = descriptor.deviceID
         self.deviceUID = descriptor.uid
         self.displayName = descriptor.name
-        self.sourceKind = descriptor.micSourceKind ?? .usbMeasurement
+        self.sourceKind = descriptor.micSourceKind ?? .builtInMac
     }
 
     public init(
@@ -215,238 +254,378 @@ public final class LocalMicCapture: AudioCaptureProvider, @unchecked Sendable {
         self.sourceKind = sourceKind
     }
 
-    public func prepare() async throws {
-        try prepareLocked()
+    deinit {
+        let session = stateLock.withLock { () -> ActiveAudioQueueSession? in
+            let current = activeSession
+            activeSession = nil
+            return current
+        }
+        session?.abort(error: LocalMicCaptureError.cancelled)
     }
 
-    private func prepareLocked() throws {
-        try lock.withLock {
-            if isPrepared, engine != nil { return }
+    public func prepare() async throws {
+        // 1. Verify macOS Microphone TCC permission before touching AudioQueue hardware.
+        let authStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+        switch authStatus {
+        case .authorized:
+            break
+        case .notDetermined:
+            let granted = await AVCaptureDevice.requestAccess(for: .audio)
+            if !granted {
+                throw LocalMicCaptureError.microphonePermissionDenied
+            }
+        case .denied, .restricted:
+            throw LocalMicCaptureError.microphonePermissionDenied
+        @unknown default:
+            throw LocalMicCaptureError.microphonePermissionDenied
+        }
 
-            let newEngine = AVAudioEngine()
-            let inputNode = newEngine.inputNode
-            if deviceID != kAudioObjectUnknown, let audioUnit = inputNode.audioUnit {
-                var targetID = deviceID
-                let status = AudioUnitSetProperty(
-                    audioUnit,
-                    kAudioOutputUnitProperty_CurrentDevice,
-                    kAudioUnitScope_Global,
-                    0,
-                    &targetID,
-                    UInt32(MemoryLayout<AudioDeviceID>.size)
-                )
-                if status != noErr {
-                    throw LocalMicCaptureError.failedToBindInputDevice(status)
-                }
-            }
-            if inputNode.isVoiceProcessingEnabled {
-                try? inputNode.setVoiceProcessingEnabled(false)
-            }
-            newEngine.prepare()
-            self.engine = newEngine
-            self.isPrepared = true
+        // 2. Resolve target input device and its true native sample rate (never touching output DAC).
+        let target = try resolveTargetInputDevice()
+        guard target.sampleRate > 0, target.sampleRate.isFinite else {
+            throw LocalMicCaptureError.invalidInputFormat
+        }
+        stateLock.withLock {
+            resolvedDevice = target
         }
     }
 
     public func record(durationSeconds: Double, phase: LanMicPhase) async throws -> CapturedAudioBuffer {
-        guard durationSeconds > 0 else {
-            throw LocalMicCaptureError.invalidDuration(durationSeconds)
-        }
-        try Task.checkCancellation()
-        try prepareLocked()
+        _ = phase
+        try await prepare()
 
-        let (activeEngine, hwSampleRate): (AVAudioEngine, Double) = try lock.withLock {
-            guard let activeEngine = engine else {
-                throw LocalMicCaptureError.engineStartFailed("引擎未初始化")
+        let target = try stateLock.withLock { () -> AudioDeviceDescriptor in
+            if let cached = resolvedDevice {
+                return cached
             }
-            // Query the hardware input format (inputFormat) rather than outputFormat so we never
-            // hit AVAudioEngineGraph's `format.sampleRate == inputHWFormat.sampleRate` NSException
-            // after binding a non-default CoreAudio input device.
-            let hwFormat = activeEngine.inputNode.inputFormat(forBus: 0)
-            let outFormat = activeEngine.inputNode.outputFormat(forBus: 0)
-            let effectiveRate = hwFormat.sampleRate > 0 ? hwFormat.sampleRate : outFormat.sampleRate
-            let effectiveChannels = hwFormat.channelCount > 0 ? hwFormat.channelCount : outFormat.channelCount
-            guard effectiveRate > 0, effectiveChannels > 0 else {
-                throw LocalMicCaptureError.invalidInputFormat
-            }
-            return (activeEngine, effectiveRate)
+            return try resolveTargetInputDevice()
         }
 
-        let targetCount = max(1, Int((durationSeconds * hwSampleRate).rounded()))
+        let nativeSampleRate = target.sampleRate
+        guard nativeSampleRate > 0, nativeSampleRate.isFinite else {
+            throw LocalMicCaptureError.invalidInputFormat
+        }
+        let targetCount = max(1, Int((max(0.05, durationSeconds) * nativeSampleRate).rounded()))
 
-        let (samples, actualSampleRate): ([Float], Double) = try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                lock.withLock {
-                    if isTapInstalled {
-                        activeEngine.inputNode.removeTap(onBus: 0)
-                        isTapInstalled = false
-                    }
-                    timeoutWorkItem?.cancel()
-                    timeoutWorkItem = nil
-                    recordedSamples.removeAll(keepingCapacity: true)
-                    recordedSamples.reserveCapacity(targetCount)
-                    capturedSampleRate = hwSampleRate
-                    targetSampleCount = targetCount
-                    recordingContinuation = continuation
-                }
+        // Abort any stale session before starting a fresh pure-input AudioQueue.
+        let previous = stateLock.withLock { () -> ActiveAudioQueueSession? in
+            let old = activeSession
+            activeSession = nil
+            return old
+        }
+        previous?.abort(error: LocalMicCaptureError.cancelled)
 
-                // Passing `format: nil` instructs AVAudioEngine to use the input node's native
-                // bus format directly, preventing ObjC NSException on sample-rate / channel mismatch.
-                activeEngine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
-                    self?.handleTapBuffer(buffer)
-                }
-
-                let timeout = DispatchWorkItem { [weak self] in
-                    self?.timeoutActiveRecording()
-                }
-                lock.withLock {
-                    isTapInstalled = true
-                    timeoutWorkItem = timeout
-                }
-                DispatchQueue.global(qos: .userInitiated).asyncAfter(
-                    deadline: .now() + durationSeconds + 5.0,
-                    execute: timeout
-                )
-
-                do {
-                    if !activeEngine.isRunning {
-                        try activeEngine.start()
-                    }
-                } catch {
-                    let pending: CheckedContinuation<([Float], Double), Error>? = lock.withLock {
-                        timeoutWorkItem?.cancel()
-                        timeoutWorkItem = nil
-                        if isTapInstalled {
-                            activeEngine.inputNode.removeTap(onBus: 0)
-                            isTapInstalled = false
-                        }
-                        let cont = recordingContinuation
-                        recordingContinuation = nil
-                        return cont
-                    }
-                    pending?.resume(throwing: LocalMicCaptureError.engineStartFailed(error.localizedDescription))
+        let session = ActiveAudioQueueSession(
+            targetSampleCount: targetCount,
+            sampleRate: nativeSampleRate,
+            teardownQueue: teardownQueue,
+            onLevelUpdate: { [weak self] levelDB in
+                self?.stateLock.withLock {
+                    self?.latestLevelDBFS = levelDB
                 }
             }
-        } onCancel: { [weak self] in
-            self?.cancelActiveRecording()
+        )
+
+        stateLock.withLock {
+            activeSession = session
+        }
+
+        let samples: [Float]
+        do {
+            samples = try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    do {
+                        try session.start(
+                            deviceUID: target.uid,
+                            durationSeconds: durationSeconds,
+                            callbackQueue: callbackQueue,
+                            continuation: continuation
+                        )
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            } onCancel: {
+                session.abort(error: LocalMicCaptureError.cancelled)
+            }
+        } catch {
+            stateLock.withLock {
+                if activeSession === session {
+                    activeSession = nil
+                }
+            }
+            throw error
+        }
+
+        stateLock.withLock {
+            if activeSession === session {
+                activeSession = nil
+            }
         }
 
         return CapturedAudioBuffer(
             samples: samples,
-            sampleRate: actualSampleRate,
+            sampleRate: nativeSampleRate,
             sourceKind: sourceKind,
             compensationApplied: false
         )
     }
 
     public func currentInputLevelDBFS() async -> Double {
-        lock.withLock { latestLevelDBFS }
+        stateLock.withLock { latestLevelDBFS }
     }
 
     public func stop() async {
-        cancelActiveRecording()
-        lock.withLock {
-            if let activeEngine = engine {
-                if isTapInstalled {
-                    activeEngine.inputNode.removeTap(onBus: 0)
-                    isTapInstalled = false
-                }
-                if activeEngine.isRunning {
-                    activeEngine.stop()
-                }
-            }
-            isPrepared = false
-            engine = nil
-            latestLevelDBFS = -120.0
+        let session = stateLock.withLock { () -> ActiveAudioQueueSession? in
+            let current = activeSession
+            activeSession = nil
+            return current
         }
+        session?.abort(error: LocalMicCaptureError.cancelled)
     }
 
-    private func handleTapBuffer(_ buffer: AVAudioPCMBuffer) {
-        let frameLength = Int(buffer.frameLength)
-        guard frameLength > 0, let channelData = buffer.floatChannelData else { return }
-        let ch0 = channelData[0]
-        let bufSampleRate = buffer.format.sampleRate
+    private func resolveTargetInputDevice() throws -> AudioDeviceDescriptor {
+        let allInputs = LocalMicDeviceEnumerator.enumerateInputDevices()
+        if !deviceUID.isEmpty, let byUID = allInputs.first(where: { $0.uid == deviceUID }) {
+            return byUID
+        }
+        if deviceID != 0, let byID = allInputs.first(where: { $0.deviceID == deviceID }) {
+            return byID
+        }
+        if deviceUID.isEmpty && deviceID == 0,
+           let fallback = allInputs.first(where: { $0.isDefault }) ?? allInputs.first {
+            return fallback
+        }
+        throw LocalMicCaptureError.deviceNotFound(uid: deviceUID)
+    }
+}
 
-        var sumSquares: Double = 0
-        for i in 0..<frameLength {
-            let v = Double(ch0[i])
+/// Thread-safe single-capture AudioQueue session.
+/// Guarantees every continuation is resumed exactly once and AudioQueueDispose
+/// is always invoked off the AudioQueue callback queue.
+private struct SendableAudioQueueRef: @unchecked Sendable {
+    let raw: AudioQueueRef
+}
+
+private final class ActiveAudioQueueSession: @unchecked Sendable {
+    private let lock = NSLock()
+    private let targetSampleCount: Int
+    private let sampleRate: Double
+    private let teardownQueue: DispatchQueue
+    private let onLevelUpdate: @Sendable (Double) -> Void
+
+    private var audioQueue: AudioQueueRef?
+    private var recordedSamples: [Float] = []
+    private var continuation: CheckedContinuation<[Float], Error>?
+    private var timeoutWorkItem: DispatchWorkItem?
+    private var finished: Bool = false
+
+    init(
+        targetSampleCount: Int,
+        sampleRate: Double,
+        teardownQueue: DispatchQueue,
+        onLevelUpdate: @escaping @Sendable (Double) -> Void
+    ) {
+        self.targetSampleCount = targetSampleCount
+        self.sampleRate = sampleRate
+        self.teardownQueue = teardownQueue
+        self.onLevelUpdate = onLevelUpdate
+        self.recordedSamples.reserveCapacity(targetSampleCount)
+    }
+
+    func start(
+        deviceUID: String,
+        durationSeconds: Double,
+        callbackQueue: DispatchQueue,
+        continuation: CheckedContinuation<[Float], Error>
+    ) throws {
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: sampleRate,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 4,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 4,
+            mChannelsPerFrame: 1,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+
+        var createdQueue: AudioQueueRef?
+        let createStatus = AudioQueueNewInputWithDispatchQueue(
+            &createdQueue,
+            &asbd,
+            0,
+            callbackQueue
+        ) { [weak self] queue, buffer, _, _, _ in
+            self?.handleInputBuffer(queue: queue, buffer: buffer)
+        }
+
+        guard createStatus == noErr, let queue = createdQueue else {
+            throw LocalMicCaptureError.engineStartFailed("AudioQueueNewInput 失败（OSStatus: \(createStatus)）")
+        }
+
+        // Bind strictly to the requested input device UID so output DAC sample rate has zero influence.
+        if !deviceUID.isEmpty {
+            var cfUIDRef = Unmanaged.passUnretained(deviceUID as CFString)
+            let bindStatus = withUnsafePointer(to: &cfUIDRef) { ptr in
+                AudioQueueSetProperty(
+                    queue,
+                    kAudioQueueProperty_CurrentDevice,
+                    ptr,
+                    UInt32(MemoryLayout<Unmanaged<CFString>>.size)
+                )
+            }
+            if bindStatus != noErr {
+                AudioQueueDispose(queue, true)
+                throw LocalMicCaptureError.failedToBindInputDevice(bindStatus)
+            }
+        }
+
+        // Allocate 4 input buffers (~40 ms each at 48 kHz).
+        let framesPerBuffer = max(512, min(4096, Int((sampleRate * 0.04).rounded())))
+        let bufferByteSize = UInt32(framesPerBuffer * MemoryLayout<Float>.size)
+        for _ in 0..<4 {
+            var bufRef: AudioQueueBufferRef?
+            let allocStatus = AudioQueueAllocateBuffer(queue, bufferByteSize, &bufRef)
+            guard allocStatus == noErr, let buf = bufRef else {
+                AudioQueueDispose(queue, true)
+                throw LocalMicCaptureError.engineStartFailed("AudioQueueAllocateBuffer 失败（OSStatus: \(allocStatus)）")
+            }
+            let enqStatus = AudioQueueEnqueueBuffer(queue, buf, 0, nil)
+            guard enqStatus == noErr else {
+                AudioQueueDispose(queue, true)
+                throw LocalMicCaptureError.engineStartFailed("AudioQueueEnqueueBuffer 失败（OSStatus: \(enqStatus)）")
+            }
+        }
+
+        let timeoutSeconds = max(4.0, durationSeconds + 3.5)
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.abort(error: LocalMicCaptureError.captureTimedOut)
+        }
+
+        lock.lock()
+        if finished {
+            lock.unlock()
+            AudioQueueDispose(queue, true)
+            throw LocalMicCaptureError.cancelled
+        }
+        self.audioQueue = queue
+        self.continuation = continuation
+        self.timeoutWorkItem = workItem
+        lock.unlock()
+
+        let startStatus = AudioQueueStart(queue, nil)
+        if startStatus != noErr {
+            // Take back continuation before throwing so it is not double-resumed.
+            lock.lock()
+            self.finished = true
+            self.continuation = nil
+            self.timeoutWorkItem = nil
+            let q = self.audioQueue
+            self.audioQueue = nil
+            lock.unlock()
+            if let q {
+                AudioQueueDispose(q, true)
+            }
+            throw LocalMicCaptureError.engineStartFailed("AudioQueueStart 失败（OSStatus: \(startStatus)）")
+        }
+
+        teardownQueue.asyncAfter(deadline: .now() + timeoutSeconds, execute: workItem)
+    }
+
+    private func handleInputBuffer(queue: AudioQueueRef, buffer: AudioQueueBufferRef) {
+        let byteSize = Int(buffer.pointee.mAudioDataByteSize)
+        let sampleCount = byteSize / MemoryLayout<Float>.size
+        if sampleCount <= 0 {
+            let shouldReenqueue = lock.withLock { !finished }
+            if shouldReenqueue {
+                _ = AudioQueueEnqueueBuffer(queue, buffer, 0, nil)
+            }
+            return
+        }
+
+        let floatPtr = buffer.pointee.mAudioData.assumingMemoryBound(to: Float.self)
+        var sumSquares = 0.0
+        for i in 0..<sampleCount {
+            let v = Double(floatPtr[i])
             sumSquares += v * v
         }
-        let rms = sqrt(sumSquares / Double(frameLength))
+        let rms = sqrt(sumSquares / Double(sampleCount))
         let levelDB = rms > 1e-9 ? 20.0 * log10(rms) : -120.0
+        onLevelUpdate(levelDB)
 
-        var completed: (CheckedContinuation<([Float], Double), Error>, [Float], Double)?
-        var shouldRemoveTapAsync = false
+        var completedContinuation: CheckedContinuation<[Float], Error>?
+        var completedSamples: [Float]?
+        var queueToDispose: AudioQueueRef?
+        var shouldReenqueue = false
+
         lock.lock()
-        latestLevelDBFS = levelDB
-        if recordingContinuation != nil {
-            if bufSampleRate > 0 {
-                capturedSampleRate = bufSampleRate
-            }
+        if !finished {
             let remaining = targetSampleCount - recordedSamples.count
-            let toCopy = min(remaining, frameLength)
+            let toCopy = min(remaining, sampleCount)
             if toCopy > 0 {
-                recordedSamples.append(contentsOf: UnsafeBufferPointer(start: ch0, count: toCopy))
+                recordedSamples.append(contentsOf: UnsafeBufferPointer(start: floatPtr, count: toCopy))
             }
             if recordedSamples.count >= targetSampleCount {
+                finished = true
                 timeoutWorkItem?.cancel()
                 timeoutWorkItem = nil
-                shouldRemoveTapAsync = isTapInstalled
-                isTapInstalled = false
-                let result = recordedSamples
-                let rate = capturedSampleRate
+                completedSamples = recordedSamples
                 recordedSamples.removeAll(keepingCapacity: false)
-                if let cont = recordingContinuation {
-                    recordingContinuation = nil
-                    completed = (cont, result, rate)
-                }
+                completedContinuation = continuation
+                continuation = nil
+                queueToDispose = audioQueue
+                audioQueue = nil
+            } else {
+                shouldReenqueue = true
             }
         }
         lock.unlock()
 
-        if shouldRemoveTapAsync {
-            // Never call removeTap synchronously inside CoreAudio's real-time tap callback.
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                guard let self else { return }
-                self.lock.withLock {
-                    if !self.isTapInstalled, let activeEngine = self.engine {
-                        activeEngine.inputNode.removeTap(onBus: 0)
-                    }
-                }
+        if shouldReenqueue {
+            _ = AudioQueueEnqueueBuffer(queue, buffer, 0, nil)
+        }
+
+        if let q = queueToDispose {
+            let box = SendableAudioQueueRef(raw: q)
+            // Never call AudioQueueStop/Dispose synchronously on the callback queue.
+            teardownQueue.async {
+                AudioQueueStop(box.raw, true)
+                AudioQueueDispose(box.raw, true)
             }
         }
 
-        if let (cont, result, rate) = completed {
-            cont.resume(returning: (result, rate))
+        if let cont = completedContinuation, let samples = completedSamples {
+            cont.resume(returning: samples)
         }
     }
 
-    private func timeoutActiveRecording() {
-        lock.lock()
-        timeoutWorkItem = nil
-        if let activeEngine = engine, isTapInstalled {
-            activeEngine.inputNode.removeTap(onBus: 0)
-            isTapInstalled = false
-        }
-        recordedSamples.removeAll(keepingCapacity: false)
-        let pending = recordingContinuation
-        recordingContinuation = nil
-        lock.unlock()
-        pending?.resume(throwing: LocalMicCaptureError.captureTimedOut)
-    }
+    func abort(error: Error) {
+        var pendingContinuation: CheckedContinuation<[Float], Error>?
+        var queueToDispose: AudioQueueRef?
 
-    private func cancelActiveRecording() {
         lock.lock()
-        timeoutWorkItem?.cancel()
-        timeoutWorkItem = nil
-        if let activeEngine = engine, isTapInstalled {
-            activeEngine.inputNode.removeTap(onBus: 0)
-            isTapInstalled = false
+        if !finished {
+            finished = true
+            timeoutWorkItem?.cancel()
+            timeoutWorkItem = nil
+            recordedSamples.removeAll(keepingCapacity: false)
+            pendingContinuation = continuation
+            continuation = nil
+            queueToDispose = audioQueue
+            audioQueue = nil
         }
-        recordedSamples.removeAll(keepingCapacity: false)
-        let pending = recordingContinuation
-        recordingContinuation = nil
         lock.unlock()
-        pending?.resume(throwing: LocalMicCaptureError.cancelled)
+
+        if let q = queueToDispose {
+            let box = SendableAudioQueueRef(raw: q)
+            teardownQueue.async {
+                AudioQueueStop(box.raw, true)
+                AudioQueueDispose(box.raw, true)
+            }
+        }
+
+        pendingContinuation?.resume(throwing: error)
     }
 }

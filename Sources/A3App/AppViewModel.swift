@@ -43,6 +43,7 @@ public final class AppViewModel: ObservableObject {
     @Published public var previewAfterCurve: FrequencyResponseCurve?
     @Published public var detectedPeakCount: Int = 2
     @Published public var uninstallStatusMessage: String?
+    @Published public var lastAudioErrorMessage: String?
 
     let dspController: (any RealtimeDSPControlling)?
     let tapController: (any ProcessTapControlling)?
@@ -200,7 +201,16 @@ public final class AppViewModel: ObservableObject {
             dspController?.setLoudnessAlign(enabled: loudnessAlignEnabled)
         }
         if let targetUID = currentOutputDevice?.uid ?? Optional(profile.deviceBinding.deviceUID) {
-            try? await tapController?.start(targetOutputDeviceUID: targetUID)
+            do {
+                try await tapController?.start(targetOutputDeviceUID: targetUID)
+                lastAudioErrorMessage = nil
+            } catch {
+                lastAudioErrorMessage = Self.friendlyDiagnosticMessage(for: error)
+                isCalibratedB = false
+                dspController?.setABMode(calibratedB: false)
+                appState = .silentTapRecovery
+                return
+            }
         }
         if let health = await tapController?.healthSnapshot(), health.tccSilenceDetected {
             appState = .silentTapRecovery
@@ -221,8 +231,13 @@ public final class AppViewModel: ObservableObject {
                 if self.currentOutputDevice == nil { await self.refreshDevices() }
                 if let target = self.currentOutputDevice {
                     // Trigger macOS System Audio Capture TCC prompt once cleanly.
-                    try? await tap.start(targetOutputDeviceUID: target.uid)
-                    await tap.stop()
+                    do {
+                        try await tap.start(targetOutputDeviceUID: target.uid)
+                        await tap.stop()
+                        self.lastAudioErrorMessage = nil
+                    } catch {
+                        self.lastAudioErrorMessage = Self.friendlyDiagnosticMessage(for: error)
+                    }
                 }
             }
         }
@@ -333,25 +348,38 @@ public final class AppViewModel: ObservableObject {
         else { appState = .emptyUncalibrated }
     }
 
-    private func ensureTapRunningForMeasurement() async {
+    private func ensureTapRunningForMeasurement() async throws {
         guard launchConfig.state == nil else { return }
         if currentOutputDevice == nil {
             await refreshDevices()
         }
-        guard let target = currentOutputDevice else { return }
+        guard let target = currentOutputDevice else {
+            throw AudioEngineError.deviceNotFound(uid: "")
+        }
         dspController?.updateSampleRate(target.sampleRate)
         if let tap = tapController, !(await tap.isRunning) {
-            try? await tap.start(targetOutputDeviceUID: target.uid)
+            try await tap.start(targetOutputDeviceUID: target.uid)
         }
+        lastAudioErrorMessage = nil
     }
 
     public func beginEnvironmentCheck() async {
         appState = .wizard(step: .environmentCheck, issue: nil)
         isWizardBusy = true
+        lastAudioErrorMessage = nil
         wizardStatusText = "正在检测环境安静度与音箱音量…"
         wizardProgress = 0.35
 
-        await ensureTapRunningForMeasurement()
+        do {
+            try await ensureTapRunningForMeasurement()
+        } catch {
+            isWizardBusy = false
+            let msg = Self.friendlyDiagnosticMessage(for: error)
+            lastAudioErrorMessage = msg
+            wizardStatusText = msg
+            appState = .wizard(step: .environmentCheck, issue: .loopbackMismatch)
+            return
+        }
 
         guard let orchestrator, let mic = makeCaptureProvider() else {
             wizardProgress = 1.0
@@ -365,23 +393,38 @@ public final class AppViewModel: ObservableObject {
             isWizardBusy = false
             if result.passed {
                 wizardProgress = 1.0
+                lastAudioErrorMessage = nil
                 wizardStatusText = "环境安静度与音量状态良好"
                 appState = .wizard(step: .measuringPoint(.center), issue: nil)
             } else {
+                lastAudioErrorMessage = nil
                 appState = .wizard(step: .environmentCheck, issue: result.issue ?? .tooNoisy)
             }
         } catch {
             isWizardBusy = false
-            appState = .wizard(step: .environmentCheck, issue: .micSilent)
+            let (issue, detail) = Self.classifyMeasurementError(error, selectedMicSource: selectedMicSource)
+            lastAudioErrorMessage = detail
+            wizardStatusText = detail
+            appState = .wizard(step: .environmentCheck, issue: issue)
         }
     }
 
     public func measureCurrentPoint() async {
         guard case .wizard(let step, _) = appState, case .measuringPoint(let position) = step else { return }
         isWizardBusy = true
+        lastAudioErrorMessage = nil
         wizardStatusText = "正在听取「\(position.displayName)」声音… 请保持安静"
 
-        await ensureTapRunningForMeasurement()
+        do {
+            try await ensureTapRunningForMeasurement()
+        } catch {
+            isWizardBusy = false
+            let msg = Self.friendlyDiagnosticMessage(for: error)
+            lastAudioErrorMessage = msg
+            wizardStatusText = msg
+            appState = .wizard(step: .measuringPoint(position), issue: .loopbackMismatch)
+            return
+        }
 
         guard let orchestrator, let mic = makeCaptureProvider() else {
             let sample = A3SampleAcousticFixtures.makeSampleProfile()
@@ -395,11 +438,14 @@ public final class AppViewModel: ObservableObject {
         }
         do {
             let point = try await orchestrator.capturePoint(position, mic: mic)
+            lastAudioErrorMessage = nil
             recordAndAdvance(point, from: position)
             if position == .right { await runClosedLoopVerification() }
         } catch {
             isWizardBusy = false
-            let issue: AudioEnvironmentIssue = selectedMicSource == .lanPhoneWeb ? .phoneDisconnected : .sweepFailed
+            let (issue, detail) = Self.classifyMeasurementError(error, selectedMicSource: selectedMicSource)
+            lastAudioErrorMessage = detail
+            wizardStatusText = detail
             appState = .wizard(step: .measuringPoint(position), issue: issue)
         }
     }
@@ -421,7 +467,16 @@ public final class AppViewModel: ObservableObject {
         wizardProgress = 0.55
         wizardStatusText = "正在开启实时校准，播放验证音实测真实效果…"
 
-        await ensureTapRunningForMeasurement()
+        lastAudioErrorMessage = nil
+        do {
+            try await ensureTapRunningForMeasurement()
+        } catch {
+            isWizardBusy = false
+            let (issue, message) = Self.classifyMeasurementError(error, selectedMicSource: selectedMicSource)
+            lastAudioErrorMessage = message
+            appState = .wizard(step: .closedLoopVerifying(round: 1), issue: issue)
+            return
+        }
 
         let target = currentOutputDevice ?? A3SampleAcousticFixtures.sampleSpeaker
         let binding = OutputDeviceBinding(
@@ -444,7 +499,9 @@ public final class AppViewModel: ObservableObject {
             }
         } catch {
             isWizardBusy = false
-            appState = .wizard(step: .closedLoopVerifying(round: 1), issue: .loopbackMismatch)
+            let (issue, message) = Self.classifyMeasurementError(error, selectedMicSource: selectedMicSource)
+            lastAudioErrorMessage = message
+            appState = .wizard(step: .closedLoopVerifying(round: 1), issue: issue)
         }
     }
 
@@ -510,10 +567,82 @@ public final class AppViewModel: ObservableObject {
         if isPlayingReferenceTrack {
             stopReferenceTrackIfNeeded()
         } else {
-            let sr = currentOutputDevice?.sampleRate ?? activeProfile?.deviceBinding.sampleRate ?? 48_000
-            dspController?.startInjection(samples: A3SampleAcousticFixtures.makeReferenceBassTrack(sampleRate: sr), channels: 1, loop: true)
+            let telemetryRate = dspController?.readTelemetry().sampleRate ?? 0
+            let sr = currentOutputDevice?.sampleRate
+                ?? (telemetryRate > 0 ? telemetryRate : nil)
+                ?? activeProfile?.deviceBinding.sampleRate
+                ?? 48_000
+            let track = ReferenceTrackSynthesizer.synthesizeAuditionLoop(sampleRate: sr)
+            dspController?.startInjection(samples: track, channels: 2, loop: true)
             isPlayingReferenceTrack = true
         }
+    }
+
+    public static func friendlyDiagnosticMessage(for error: Error) -> String {
+        if let audioErr = error as? AudioEngineError {
+            switch audioErr {
+            case .deviceNotFound:
+                return "未找到当前音箱输出设备，请确认音箱已连接并在系统声音设置中选中。"
+            case .processTapCreationFailed, .selfProcessObjectUnavailable, .tapUIDUnavailable, .tapFormatUnavailable:
+                return "无法接管系统声音输出，请在“系统设置 → 隐私与安全性 → 屏幕与系统音频录制”中允许本应用后重试。"
+            case .aggregateDeviceCreationFailed, .ioProcCreationFailed, .deviceStartFailed:
+                return "音箱音频通道启动失败，请检查音箱是否被其他独占音频软件占用，然后重试。"
+            case .unsupportedStreamFormat:
+                return "当前音箱的音频流格式暂不兼容，请切换标准输出格式后重试。"
+            default:
+                return audioErr.localizedDescription
+            }
+        }
+        if let micErr = error as? LocalMicCaptureError {
+            switch micErr {
+            case .microphonePermissionDenied:
+                return "尚未开启麦克风权限，请在“系统设置 → 隐私与安全性 → 麦克风”中勾选本应用，或改用手机扫码收音。"
+            case .deviceNotFound:
+                return "未找到选中的麦克风，请检查连接状态，或切换其他麦克风 / 手机扫码收音。"
+            case .failedToBindInputDevice, .engineStartFailed, .invalidInputFormat:
+                return "麦克风未能正常开启，请确认麦克风未被其他应用独占后重试，或改用手机扫码收音。"
+            case .captureTimedOut:
+                return "麦克风长时间未收到声音数据，请检查麦克风权限和设备连接后重试。"
+            case .cancelled:
+                return "本次收音已取消。"
+            }
+        }
+        if let orchErr = error as? CalibrationOrchestratorError {
+            return orchErr.localizedDescription
+        }
+        return "音频检测未能顺利完成：\(error.localizedDescription)"
+    }
+
+    public static func classifyMeasurementError(
+        _ error: Error,
+        selectedMicSource: MicSourceKind
+    ) -> (AudioEnvironmentIssue, String) {
+        let message = friendlyDiagnosticMessage(for: error)
+        if error is AudioEngineError {
+            return (.loopbackMismatch, message)
+        }
+        if let micErr = error as? LocalMicCaptureError {
+            switch micErr {
+            case .microphonePermissionDenied, .deviceNotFound, .captureTimedOut:
+                return (.micSilent, message)
+            case .failedToBindInputDevice, .engineStartFailed, .invalidInputFormat:
+                return (.sweepFailed, message)
+            case .cancelled:
+                return (.sweepFailed, message)
+            }
+        }
+        if let orchErr = error as? CalibrationOrchestratorError {
+            switch orchErr {
+            case .physicalVerificationFailed, .presetApplicationFailed:
+                return (.loopbackMismatch, message)
+            case .measurementQualityGateFailed, .missingCenterMeasurement, .cancelled:
+                return (.sweepFailed, message)
+            }
+        }
+        if selectedMicSource == .lanPhoneWeb {
+            return (.phoneDisconnected, message)
+        }
+        return (.sweepFailed, message)
     }
 
     public func stopReferenceTrackIfNeeded() {

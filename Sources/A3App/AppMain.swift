@@ -357,6 +357,9 @@ final class A3AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 @main
 struct A3AcousticCalibratorMain {
     static func main() {
+        if CommandLine.arguments.contains("--run-real-selftest") {
+            RealSelfTestRunner.runAndExit()
+        }
         MainActor.assumeIsolated {
             let app = NSApplication.shared
             let delegate = A3AppDelegate()

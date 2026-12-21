@@ -369,7 +369,10 @@ public struct WizardView: View {
             Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 18)).foregroundStyle(DesignTokens.statusWarning)
             VStack(alignment: .leading, spacing: 3) {
                 Text(title).font(DesignTokens.fontBodySemibold).foregroundStyle(DesignTokens.textPrimary)
-                Text(message).font(DesignTokens.fontCaption).foregroundStyle(DesignTokens.textSecondary).fixedSize(horizontal: false, vertical: true)
+                Text((viewModel.lastAudioErrorMessage?.isEmpty == false ? viewModel.lastAudioErrorMessage! : message))
+                    .font(DesignTokens.fontCaption)
+                    .foregroundStyle(DesignTokens.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Spacer()
             Button {
