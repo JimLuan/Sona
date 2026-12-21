@@ -475,4 +475,60 @@ struct CalibrationOrchestratorTests {
         #expect(!dsp.snapshot.calibratedB)
         #expect(!dsp.snapshot.isInjecting)
     }
+
+    @Test("DefaultCalibrationAcousticAnalyzer rejects -40 dB full-band drift and aligns +-2 dB drift")
+    func orchestratorAnalyzerMidbandOffsetGuard() {
+        let analyzer = DefaultCalibrationAcousticAnalyzer()
+        let grid = DefaultCalibrationAcousticAnalyzer.defaultGridFrequencies
+        let magsA = grid.map { f in 9.5 * exp(-pow(log2(f / 88.9) / 0.14, 2.0)) }
+        let curveA = FrequencyResponseCurve(frequenciesHz: grid, magnitudesDB: magsA, sampleRate: 48_000.0)
+        let target = analyzer.computeTargetCurve(from: curveA)
+        let presets = analyzer.solveInitialPresets(averagedCurve: curveA, targetCurve: target)
+        let stdPreset = presets[.standard]!
+
+        // Case 1: -40 dB full-band drop must be rejected with clear Chinese reason and no fake bass trap
+        let droppedMagsB = grid.map { f in
+            (curveA.magnitudeDB(at: f) ?? 0.0)
+                + DefaultCalibrationAcousticAnalyzer.combinedFilterResponseDB(sections: stdPreset.sections, at: f)
+                - 40.0
+        }
+        let droppedCurveB = FrequencyResponseCurve(frequenciesHz: grid, magnitudesDB: droppedMagsB, sampleRate: 48_000.0)
+        let rejected = analyzer.evaluateAndRefineClosedLoop(
+            H_A_center: curveA,
+            H_A_avg: curveA,
+            H_B_center: droppedCurveB,
+            targetCurve: target,
+            currentPreset: stdPreset,
+            round: 1,
+            maxRounds: 2
+        )
+        #expect(!rejected.report.verified)
+        #expect(rejected.report.failureReason != nil)
+        #expect(rejected.report.H_B_est == curveA)
+
+        // Case 2: -2.0 dB small drift is aligned in midband so H_B_est stays accurate without fake bass trap
+        let driftedMagsB = grid.map { f in
+            (curveA.magnitudeDB(at: f) ?? 0.0)
+                + DefaultCalibrationAcousticAnalyzer.combinedFilterResponseDB(sections: stdPreset.sections, at: f)
+                - 2.0
+        }
+        let driftedCurveB = FrequencyResponseCurve(frequenciesHz: grid, magnitudesDB: driftedMagsB, sampleRate: 48_000.0)
+        let accepted = analyzer.evaluateAndRefineClosedLoop(
+            H_A_center: curveA,
+            H_A_avg: curveA,
+            H_B_center: driftedCurveB,
+            targetCurve: target,
+            currentPreset: stdPreset,
+            round: 1,
+            maxRounds: 2
+        )
+        #expect(accepted.report.verified)
+        #expect(accepted.report.midHighDeltaDB < 0.5)
+        for fCheck in [180.0, 220.0, 500.0, 1_000.0] {
+            let expected = (curveA.magnitudeDB(at: fCheck) ?? 0.0)
+                + DefaultCalibrationAcousticAnalyzer.combinedFilterResponseDB(sections: stdPreset.sections, at: fCheck)
+            let actual = accepted.report.H_B_est.magnitudeDB(at: fCheck) ?? 0.0
+            #expect(abs(actual - expected) < 0.35)
+        }
+    }
 }

@@ -199,6 +199,78 @@ struct AcousticDSPTests {
         #expect(abs(track[track.count - 1]) < 1e-4)
     }
 
+    @Test("PEQSolver enforces minQ >= 2.5, combined cascaded cut caps (-5/-7.5/-10.5 dB), and 1.2 dB/oct bass warmth")
+    func peqSolverCombinedCutCapAndMinQ() {
+        #expect(PEQSolver.minQ == 2.5)
+        #expect(PEQSolver.naturalTiltDBPerOctave == 1.2)
+        #expect(PEQSolver.overCutPenaltyWeight >= 2.0)
+
+        let grid = Deconvolver.canonicalFrequencyGrid()
+        // Clustered bass peaks mimicking real room boom (88 Hz, 127 Hz, 145 Hz, 195 Hz)
+        let mags = grid.map { f -> Double in
+            var db = 0.0
+            db += 12.0 * exp(-pow(log2(f / 88.9) / 0.14, 2.0))
+            db += 11.5 * exp(-pow(log2(f / 126.9) / 0.16, 2.0))
+            db += 9.5 * exp(-pow(log2(f / 145.5) / 0.15, 2.0))
+            db += 6.0 * exp(-pow(log2(f / 194.9) / 0.14, 2.0))
+            return db
+        }
+        let roomCurve = FrequencyResponseCurve(frequenciesHz: grid, magnitudesDB: mags)
+        let solved = PEQSolver.solveAllPresets(response: roomCurve, sampleRate: 48_000.0)
+        let denseLowGrid = Deconvolver.canonicalFrequencyGrid(count: 256, minHz: 25.0, maxHz: 300.0)
+
+        let expectedCaps: [CalibrationIntensity: Double] = [
+            .gentle: -5.0,
+            .standard: -7.5,
+            .strong: -10.5,
+        ]
+
+        for tier in CalibrationIntensity.allCases {
+            let preset = solved.presets[tier]!
+            let cap = expectedCaps[tier]!
+            #expect(tier.maxCombinedCutDB == cap)
+            #expect(!preset.sections.isEmpty)
+
+            for s in preset.sections {
+                #expect(s.q >= 2.5 - 1e-6)
+                #expect(s.gainDB <= 0.0)
+            }
+
+            let minCombined = denseLowGrid
+                .map { PEQSolver.combinedMagnitudeDB(of: preset.sections, at: $0, sampleRate: 48_000.0) }
+                .min() ?? 0.0
+            #expect(minCombined >= cap - 0.05)
+
+            for fHigh in [400.0, 500.0, 1_000.0, 2_000.0] {
+                let shift = abs(PEQSolver.combinedMagnitudeDB(of: preset.sections, at: fHigh, sampleRate: 48_000.0))
+                #expect(shift <= 0.51)
+            }
+
+            // Also verify ClosedLoopRefiner.refineSectionsOnce obeys minQ >= 2.5 and combined cut cap
+            let aggressiveLowQ = [
+                BiquadSection(frequencyHz: 88.9, gainDB: -6.0, q: 1.4),
+                BiquadSection(frequencyHz: 112.0, gainDB: -6.0, q: 1.5),
+                BiquadSection(frequencyHz: 135.0, gainDB: -5.0, q: 1.8),
+            ]
+            let refined = ClosedLoopRefiner.refineSectionsOnce(
+                sections: aggressiveLowQ,
+                H_B_est: roomCurve,
+                targetCurve: solved.targetCurve,
+                intensity: tier,
+                evalGrid: denseLowGrid,
+                sampleRate: 48_000.0
+            )
+            for s in refined {
+                #expect(s.q >= 2.5 - 1e-6)
+                #expect(s.gainDB <= 0.0)
+            }
+            let minRefinedCombined = denseLowGrid
+                .map { PEQSolver.combinedMagnitudeDB(of: refined, at: $0, sampleRate: 48_000.0) }
+                .min() ?? 0.0
+            #expect(minRefinedCombined >= cap - 0.05)
+        }
+    }
+
     // MARK: - Helper
 
     private func applyPeakingBiquad(

@@ -193,19 +193,29 @@ public struct DefaultCalibrationAcousticAnalyzer: CalibrationAcousticAnalyzing, 
             : Self.analysisSampleRate
         let evalGrid = Deconvolver.canonicalFrequencyGrid(count: 128, minHz: 25.0, maxHz: 300.0)
 
-        let H_B_est = ClosedLoopRefiner.projectToSpatialAverage(
-            H_A_avg: H_A_avg,
+        let midbandOffsetDB = ClosedLoopRefiner.computeMidbandOffsetDB(
             H_A_center: H_A_center,
             H_B_center: H_B_center
         )
+        let midbandInvalid = abs(midbandOffsetDB) > ClosedLoopRefiner.maxAllowedMidbandOffsetDB
+        let H_B_est = midbandInvalid
+            ? H_A_avg
+            : ClosedLoopRefiner.projectToSpatialAverage(
+                H_A_avg: H_A_avg,
+                H_A_center: H_A_center,
+                H_B_center: H_B_center,
+                midbandOffsetDB: midbandOffsetDB
+            )
 
         let deepest = evalGrid
             .map { f in (f, PEQSolver.combinedMagnitudeDB(of: currentPreset.sections, at: f, sampleRate: sr)) }
             .min { $0.1 < $1.1 } ?? (80.0, 0.0)
         let primaryFreq = deepest.0
         let predictedCutDB = deepest.1
-        let deltaObsDB = (H_B_center.magnitudeDB(at: primaryFreq) ?? 0.0)
-            - (H_A_center.magnitudeDB(at: primaryFreq) ?? 0.0)
+        let deltaObsDB = midbandInvalid
+            ? 0.0
+            : (((H_B_center.magnitudeDB(at: primaryFreq) ?? 0.0)
+                - (H_A_center.magnitudeDB(at: primaryFreq) ?? 0.0)) - midbandOffsetDB)
 
         let peakBefore = evalGrid
             .map { max(0.0, (H_A_avg.magnitudeDB(at: $0) ?? 0.0) - (targetCurve.magnitudeDB(at: $0) ?? 0.0)) }
@@ -251,6 +261,19 @@ public struct DefaultCalibrationAcousticAnalyzer: CalibrationAcousticAnalyzing, 
             )
         }
 
+        // Midband level consistency gate (400 Hz - 2 kHz): reject > 6.0 dB full-band drift
+        if midbandInvalid {
+            return ClosedLoopEvaluationOutcome(
+                report: makeReport(
+                    flatBypass: false,
+                    verified: false,
+                    failure: ClosedLoopRefiner.midbandOffsetFailureReason(offsetDB: midbandOffsetDB)
+                ),
+                refinedPreset: nil,
+                converged: false
+            )
+        }
+
         // Flat-room boundary (frozen-spec-addendum.md §2)
         if abs(predictedCutDB) < A3Constants.flatRoomPeakThresholdDB || currentPreset.sections.isEmpty {
             let maxDelta = evalGrid
@@ -291,7 +314,8 @@ public struct DefaultCalibrationAcousticAnalyzer: CalibrationAcousticAnalyzing, 
                 H_B_est: H_B_est,
                 targetCurve: targetCurve,
                 intensity: currentPreset.intensity,
-                evalGrid: evalGrid
+                evalGrid: evalGrid,
+                sampleRate: sr
             )
             let makeup = LoudnessMatcher.computeMakeupGainDB(sections: nextSections, sampleRate: sr)
             refined = FilterPreset(
@@ -487,7 +511,13 @@ public actor CalibrationOrchestrator: CalibrationOrchestrating {
             throw CalibrationOrchestratorError.missingCenterMeasurement
         }
 
-        let activeSampleRate = effectiveOutputSampleRate(override: targetDevice.sampleRate > 0 ? targetDevice.sampleRate : nil)
+        try await mic.prepare()
+        let liveRate = dspController.readTelemetry().sampleRate
+        let activeSampleRate = effectiveOutputSampleRate(
+            override: (liveRate > 0 && liveRate.isFinite)
+                ? liveRate
+                : (targetDevice.sampleRate > 0 ? targetDevice.sampleRate : nil)
+        )
         dspController.updateSampleRate(activeSampleRate)
 
         let H_A_center = centerPoint.curve
@@ -496,12 +526,15 @@ public actor CalibrationOrchestrator: CalibrationOrchestrating {
         var presets = analyzer.solveInitialPresets(averagedCurve: H_A_avg, targetCurve: targetCurve)
         var workingPreset = presets[intensity] ?? FilterPreset(intensity: intensity, sections: [], makeupGainDB: 0.0)
 
+        let initialVerifyPreset = LoudnessMatcher.verificationPreset(from: workingPreset)
         dspController.setLoudnessAlign(enabled: false)
-        guard dspController.applyPreset(workingPreset, sampleRate: activeSampleRate) else {
+        guard dspController.applyPreset(initialVerifyPreset, sampleRate: activeSampleRate) else {
             dspController.setABMode(calibratedB: false)
             throw CalibrationOrchestratorError.presetApplicationFailed
         }
         dspController.setABMode(calibratedB: true)
+        // Allow 25 ms A/B and filter-bank crossfade to settle completely before sweep injection
+        try await Task.sleep(nanoseconds: 50_000_000)
 
         let sweep = analyzer.generateMeasurementSweep(sampleRate: activeSampleRate)
         var finalReport: ClosedLoopVerificationReport?
@@ -514,22 +547,42 @@ public actor CalibrationOrchestrator: CalibrationOrchestrating {
                 statusText: round == 1 ? "正在开启校准效果自动复测验证…" : "正在进行第 \(round) 轮自动残差微调复测…"
             )
 
-            dspController.setLoudnessAlign(enabled: false)
-            dspController.setABMode(calibratedB: true)
-            dspController.startInjection(samples: sweep, channels: 1, loop: false)
+            var bestBPoint: MeasurementPoint?
+            for attempt in 0...maxCaptureRetries {
+                try checkCancelled()
+                dspController.setLoudnessAlign(enabled: false)
+                dspController.setABMode(calibratedB: true)
+                dspController.startInjection(samples: sweep, channels: 1, loop: false)
 
-            let capturedB: CapturedAudioBuffer
-            do {
-                capturedB = try await mic.record(durationSeconds: sweepCaptureDurationSeconds, phase: .verifyingB)
-            } catch {
+                let capturedB: CapturedAudioBuffer
+                do {
+                    capturedB = try await mic.record(durationSeconds: sweepCaptureDurationSeconds, phase: .verifyingB)
+                } catch {
+                    dspController.stopInjection()
+                    dspController.setABMode(calibratedB: false)
+                    throw error
+                }
                 dspController.stopInjection()
-                dspController.setABMode(calibratedB: false)
-                throw error
-            }
-            dspController.stopInjection()
-            try checkCancelled()
+                try checkCancelled()
 
-            let bPoint = analyzer.analyzeSweepCapture(capturedB, position: .center)
+                let candidate = analyzer.analyzeSweepCapture(capturedB, position: .center)
+                bestBPoint = candidate
+                if candidate.snrDB >= A3Constants.minSNR20To300HzDB
+                    && candidate.psnrDB >= A3Constants.minPSNRDB
+                    && candidate.coherence20To300Hz >= A3Constants.minCoherence20To300Hz {
+                    break
+                }
+                if attempt < maxCaptureRetries {
+                    emit(
+                        step: .closedLoopVerifying(round: round),
+                        progress: Double(round - 1) / Double(maxRefinementRounds),
+                        statusText: "复测扫频受干扰，正在自动重试（第 \(attempt + 1) 次）…",
+                        issue: .sweepFailed
+                    )
+                }
+            }
+
+            let bPoint = bestBPoint!
             let outcome = analyzer.evaluateAndRefineClosedLoop(
                 H_A_center: H_A_center,
                 H_A_avg: H_A_avg,
@@ -555,10 +608,12 @@ public actor CalibrationOrchestrator: CalibrationOrchestrating {
             if outcome.converged { break }
             if let refined = outcome.refinedPreset {
                 workingPreset = refined
-                guard dspController.applyPreset(workingPreset, sampleRate: activeSampleRate) else {
+                let verifyRefined = LoudnessMatcher.verificationPreset(from: workingPreset)
+                guard dspController.applyPreset(verifyRefined, sampleRate: activeSampleRate) else {
                     dspController.setABMode(calibratedB: false)
                     throw CalibrationOrchestratorError.presetApplicationFailed
                 }
+                try await Task.sleep(nanoseconds: 50_000_000)
             } else { break }
         }
 
@@ -567,8 +622,9 @@ public actor CalibrationOrchestrator: CalibrationOrchestrating {
             throw CalibrationOrchestratorError.cancelled
         }
 
-        presets[intensity] = workingPreset
-        _ = dspController.applyPreset(workingPreset, sampleRate: activeSampleRate)
+        let finalAuditionPreset = LoudnessMatcher.auditionPreset(from: workingPreset, sampleRate: activeSampleRate)
+        presets[intensity] = finalAuditionPreset
+        _ = dspController.applyPreset(finalAuditionPreset, sampleRate: activeSampleRate)
         dspController.setLoudnessAlign(enabled: true)
         dspController.setABMode(calibratedB: true)
 

@@ -25,6 +25,9 @@ public enum ClosedLoopRefiner {
     public static let flatRoomMaxDeltaDB: Double = 1.5
     public static let minEffectiveCutDB: Double = -1.5
     public static let minEffectiveRatio: Double = 0.35
+    public static let maxAllowedMidbandOffsetDB: Double = 6.0
+    public static let midbandCheckMinHz: Double = 400.0
+    public static let midbandCheckMaxHz: Double = 2_000.0
 
     /// Executes physical B-state verification and 1-2 rounds of damped residual convergence.
     /// `measureBStateCenter` receives a verification preset with `makeupGainDB == 0.0`,
@@ -52,6 +55,26 @@ public enum ClosedLoopRefiner {
 
         var currentPreset = LoudnessMatcher.verificationPreset(from: initialPreset)
         var latestHBCenter = try await measureBStateCenter(currentPreset)
+        var midbandOffsetDB = computeMidbandOffsetDB(H_A_center: H_A_center, H_B_center: latestHBCenter)
+
+        // Midband level consistency gate (400 Hz - 2 kHz): reject > 6.0 dB full-band drift
+        if abs(midbandOffsetDB) > maxAllowedMidbandOffsetDB {
+            let report = buildReport(
+                H_A_center: H_A_center,
+                H_A_avg: H_A_avg,
+                H_B_center: latestHBCenter,
+                H_B_est: H_A_avg,
+                targetCurve: targetCurve,
+                primaryFreqHz: primary.frequencyHz,
+                predictedCutDB: primary.predictedCutDB,
+                effectiveCutDB: 0.0,
+                flatRoomBypass: false,
+                convergedRounds: 1,
+                verified: false,
+                failureReason: midbandOffsetFailureReason(offsetDB: midbandOffsetDB)
+            )
+            return ClosedLoopRefinementOutcome(finalPreset: initialPreset, report: report)
+        }
 
         // Branch A: Flat room bypass (max theoretical cut < 2.0 dB)
         if abs(primary.predictedCutDB) < flatRoomThresholdDB || currentPreset.sections.isEmpty {
@@ -64,7 +87,8 @@ public enum ClosedLoopRefiner {
             let latestHBEst = projectToSpatialAverage(
                 H_A_avg: H_A_avg,
                 H_A_center: H_A_center,
-                H_B_center: latestHBCenter
+                H_B_center: latestHBCenter,
+                midbandOffsetDB: midbandOffsetDB
             )
             let finalPreset = LoudnessMatcher.auditionPreset(from: currentPreset, sampleRate: sampleRate)
             let report = buildReport(
@@ -75,8 +99,8 @@ public enum ClosedLoopRefiner {
                 targetCurve: targetCurve,
                 primaryFreqHz: primary.frequencyHz,
                 predictedCutDB: primary.predictedCutDB,
-                effectiveCutDB: (latestHBCenter.magnitudeDB(at: primary.frequencyHz) ?? 0.0)
-                    - (H_A_center.magnitudeDB(at: primary.frequencyHz) ?? 0.0),
+                effectiveCutDB: ((latestHBCenter.magnitudeDB(at: primary.frequencyHz) ?? 0.0)
+                    - (H_A_center.magnitudeDB(at: primary.frequencyHz) ?? 0.0)) - midbandOffsetDB,
                 flatRoomBypass: true,
                 convergedRounds: 1,
                 verified: passed,
@@ -85,15 +109,16 @@ public enum ClosedLoopRefiner {
             return ClosedLoopRefinementOutcome(finalPreset: finalPreset, report: report)
         }
 
-        // Branch B: Physical effectiveness gate via same-point differential
-        let deltaObs = (latestHBCenter.magnitudeDB(at: primary.frequencyHz) ?? 0.0)
-            - (H_A_center.magnitudeDB(at: primary.frequencyHz) ?? 0.0)
+        // Branch B: Physical effectiveness gate via midband-aligned same-point differential
+        let deltaObs = ((latestHBCenter.magnitudeDB(at: primary.frequencyHz) ?? 0.0)
+            - (H_A_center.magnitudeDB(at: primary.frequencyHz) ?? 0.0)) - midbandOffsetDB
         let ratio = abs(deltaObs) / max(abs(primary.predictedCutDB), 1e-6)
         if deltaObs > minEffectiveCutDB || ratio < minEffectiveRatio {
             let latestHBEst = projectToSpatialAverage(
                 H_A_avg: H_A_avg,
                 H_A_center: H_A_center,
-                H_B_center: latestHBCenter
+                H_B_center: latestHBCenter,
+                midbandOffsetDB: midbandOffsetDB
             )
             let report = buildReport(
                 H_A_center: H_A_center,
@@ -116,7 +141,8 @@ public enum ClosedLoopRefiner {
         var latestHBEst = projectToSpatialAverage(
             H_A_avg: H_A_avg,
             H_A_center: H_A_center,
-            H_B_center: latestHBCenter
+            H_B_center: latestHBCenter,
+            midbandOffsetDB: midbandOffsetDB
         )
         var completedRounds = 1
 
@@ -135,7 +161,8 @@ public enum ClosedLoopRefiner {
                 H_B_est: latestHBEst,
                 targetCurve: targetCurve,
                 intensity: intensity,
-                evalGrid: evalGrid
+                evalGrid: evalGrid,
+                sampleRate: sampleRate
             )
             currentPreset = FilterPreset(
                 intensity: intensity,
@@ -143,18 +170,37 @@ public enum ClosedLoopRefiner {
                 makeupGainDB: 0.0
             )
             latestHBCenter = try await measureBStateCenter(currentPreset)
+            midbandOffsetDB = computeMidbandOffsetDB(H_A_center: H_A_center, H_B_center: latestHBCenter)
+            if abs(midbandOffsetDB) > maxAllowedMidbandOffsetDB {
+                let report = buildReport(
+                    H_A_center: H_A_center,
+                    H_A_avg: H_A_avg,
+                    H_B_center: latestHBCenter,
+                    H_B_est: H_A_avg,
+                    targetCurve: targetCurve,
+                    primaryFreqHz: primary.frequencyHz,
+                    predictedCutDB: primary.predictedCutDB,
+                    effectiveCutDB: 0.0,
+                    flatRoomBypass: false,
+                    convergedRounds: completedRounds + 1,
+                    verified: false,
+                    failureReason: midbandOffsetFailureReason(offsetDB: midbandOffsetDB)
+                )
+                return ClosedLoopRefinementOutcome(finalPreset: initialPreset, report: report)
+            }
             latestHBEst = projectToSpatialAverage(
                 H_A_avg: H_A_avg,
                 H_A_center: H_A_center,
-                H_B_center: latestHBCenter
+                H_B_center: latestHBCenter,
+                midbandOffsetDB: midbandOffsetDB
             )
             completedRounds += 1
         }
 
         // Re-enable loudness alignment for final audition delivery
         let finalPreset = LoudnessMatcher.auditionPreset(from: currentPreset, sampleRate: sampleRate)
-        let finalEffectiveCut = (latestHBCenter.magnitudeDB(at: primary.frequencyHz) ?? 0.0)
-            - (H_A_center.magnitudeDB(at: primary.frequencyHz) ?? 0.0)
+        let finalEffectiveCut = ((latestHBCenter.magnitudeDB(at: primary.frequencyHz) ?? 0.0)
+            - (H_A_center.magnitudeDB(at: primary.frequencyHz) ?? 0.0)) - midbandOffsetDB
         let report = buildReport(
             H_A_center: H_A_center,
             H_A_avg: H_A_avg,
@@ -174,12 +220,46 @@ public enum ClosedLoopRefiner {
 
     // MARK: - Pure Math Building Blocks
 
-    /// H_B_est(f) = H_A_avg(f) + (H_B_center(f) - H_A_center(f))
+    /// Median level difference (H_B_center - H_A_center) across untouched 400 Hz – 2 kHz midband.
+    public static func computeMidbandOffsetDB(
+        H_A_center: FrequencyResponseCurve,
+        H_B_center: FrequencyResponseCurve
+    ) -> Double {
+        let midGrid = Deconvolver.canonicalFrequencyGrid(
+            count: 64,
+            minHz: midbandCheckMinHz,
+            maxHz: midbandCheckMaxHz
+        )
+        var diffs: [Double] = []
+        diffs.reserveCapacity(midGrid.count)
+        for f in midGrid {
+            guard let a = H_A_center.magnitudeDB(at: f),
+                  let b = H_B_center.magnitudeDB(at: f),
+                  a.isFinite, b.isFinite else {
+                continue
+            }
+            diffs.append(b - a)
+        }
+        guard !diffs.isEmpty else { return 0.0 }
+        diffs.sort()
+        let mid = diffs.count / 2
+        if diffs.count % 2 == 1 {
+            return diffs[mid]
+        }
+        return 0.5 * (diffs[mid - 1] + diffs[mid])
+    }
+
+    public static func midbandOffsetFailureReason(offsetDB: Double) -> String {
+        "B 态复测中频电平异常偏移（\(String(format: "%+.1f", offsetDB)) dB），请保持麦克风位置和音箱音量稳定后重新测量"
+    }
+
+    /// H_B_est(f) = H_A_avg(f) + ((H_B_center(f) - midbandOffsetDB) - H_A_center(f))
     /// Guards against deep-null noise-floor subtraction artifacts (e.g., -144 dB vs -26 dB -> +118 dB).
     public static func projectToSpatialAverage(
         H_A_avg: FrequencyResponseCurve,
         H_A_center: FrequencyResponseCurve,
-        H_B_center: FrequencyResponseCurve
+        H_B_center: FrequencyResponseCurve,
+        midbandOffsetDB: Double = 0.0
     ) -> FrequencyResponseCurve {
         let freqs = H_A_avg.frequenciesHz
         let refDB = midbandReferenceDB(of: H_A_center) ?? midbandReferenceDB(of: H_A_avg) ?? 0.0
@@ -191,12 +271,13 @@ public enum ClosedLoopRefiner {
             let aAvg = H_A_avg.magnitudesDB[i]
             let aCenter = H_A_center.magnitudeDB(at: f) ?? aAvg
             let bCenter = H_B_center.magnitudeDB(at: f) ?? aCenter
+            let alignedBCenter = bCenter - midbandOffsetDB
 
             let delta: Double
-            if !aCenter.isFinite || !bCenter.isFinite || aCenter < deepNullFloorDB || bCenter < deepNullFloorDB {
+            if !aCenter.isFinite || !alignedBCenter.isFinite || aCenter < deepNullFloorDB || alignedBCenter < deepNullFloorDB {
                 delta = 0.0
             } else {
-                let rawDelta = bCenter - aCenter
+                let rawDelta = alignedBCenter - aCenter
                 if f > 400.0 && abs(rawDelta) > 12.0 {
                     delta = max(-6.0, min(6.0, rawDelta))
                 } else {
@@ -225,14 +306,16 @@ public enum ClosedLoopRefiner {
         return allVals[allVals.count / 2]
     }
 
-    /// Single damped residual update step (alpha = 0.65).
+    /// Single damped residual update step (alpha = 0.65), enforcing minQ >= 2.5 and combined cut cap.
     public static func refineSectionsOnce(
         sections: [BiquadSection],
         H_B_est: FrequencyResponseCurve,
         targetCurve: FrequencyResponseCurve,
         intensity: CalibrationIntensity,
-        evalGrid: [Double]
+        evalGrid: [Double],
+        sampleRate: Double = 48_000.0
     ) -> [BiquadSection] {
+        let stageMinGain = max(intensity.maxCutDB, intensity.maxCombinedCutDB)
         var updated = sections.map { s -> BiquadSection in
             let hb = H_B_est.magnitudeDB(at: s.frequencyHz) ?? 0.0
             let t = targetCurve.magnitudeDB(at: s.frequencyHz) ?? 0.0
@@ -240,12 +323,13 @@ public enum ClosedLoopRefiner {
             var newGain = s.gainDB
             if residual > 1.0 {
                 // Under-cut: deepen attenuation with damping
-                newGain = max(intensity.maxCutDB, s.gainDB - dampingAlpha * residual)
+                newGain = max(stageMinGain, s.gainDB - dampingAlpha * residual)
             } else if residual < -1.5 {
                 // Over-cut: pull back toward 0 dB with damping
                 newGain = min(0.0, s.gainDB - dampingAlpha * residual)
             }
-            return BiquadSection(id: s.id, frequencyHz: s.frequencyHz, gainDB: newGain, q: s.q)
+            let clampedQ = min(intensity.maxQ, max(PEQSolver.minQ, s.q))
+            return BiquadSection(id: s.id, frequencyHz: s.frequencyHz, gainDB: newGain, q: clampedQ)
         }
 
         // Uncovered secondary peak > +2.5 dB when stage budget allows
@@ -262,12 +346,15 @@ public enum ClosedLoopRefiner {
                 }
             }
             if let fNew = bestFreq {
-                let gNew = max(intensity.maxCutDB, -dampingAlpha * bestResidual)
-                let qNew = min(intensity.maxQ, 4.0)
+                let gNew = max(stageMinGain, -dampingAlpha * bestResidual)
+                let qNew = min(intensity.maxQ, max(PEQSolver.minQ, 4.0))
                 updated.append(BiquadSection(frequencyHz: fNew, gainDB: gNew, q: qNew))
                 updated.sort { $0.frequencyHz < $1.frequencyHz }
             }
         }
+        PEQSolver.enforceCombinedCutCap(sections: &updated, intensity: intensity, sampleRate: sampleRate)
+        PEQSolver.enforceHighBandIsolation(sections: &updated, intensity: intensity, sampleRate: sampleRate)
+        PEQSolver.enforceCombinedCutCap(sections: &updated, intensity: intensity, sampleRate: sampleRate)
         return updated
     }
 

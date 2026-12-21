@@ -6,8 +6,9 @@ import Foundation
 public enum PEQSolver {
     public static let minFilterHz: Double = 25.0
     public static let maxFilterHz: Double = 300.0
-    public static let minQ: Double = 0.8
-    public static let naturalTiltDBPerOctave: Double = 0.8
+    public static let minQ: Double = 2.5
+    public static let naturalTiltDBPerOctave: Double = 1.2
+    public static let overCutPenaltyWeight: Double = 2.5
     public static let maxHighBandDeviationDB: Double = 0.5
 
     // MARK: - RBJ Peaking EQ Biquad Math
@@ -109,7 +110,7 @@ public enum PEQSolver {
 
     /// Builds the Natural Tilt target curve T(f):
     /// - Anchored at median(300..1000 Hz) above 300 Hz to preserve original mid/high timbre
-    /// - Gentle -0.8 dB/oct downward slope from bass into 300 Hz (rising toward bass)
+    /// - Gentle +1.2 dB/oct natural bass warmth rising toward low frequencies below 300 Hz
     /// - Follows natural speaker roll-off below detected f_rolloff (25-65 Hz, fallback 40 Hz)
     public static func buildTargetCurve(
         from response: FrequencyResponseCurve
@@ -180,7 +181,7 @@ public enum PEQSolver {
 
         var sections: [BiquadSection] = []
         let maxStages = intensity.maxStages
-        let maxCut = intensity.maxCutDB // negative
+        let maxCut = max(intensity.maxCutDB, intensity.maxCombinedCutDB) // negative
         let maxQ = intensity.maxQ
         let trigger = intensity.triggerThresholdDB
 
@@ -219,7 +220,9 @@ public enum PEQSolver {
         }
 
         sections = mergeRedundantSections(sections, intensity: intensity)
+        enforceCombinedCutCap(sections: &sections, intensity: intensity, sampleRate: sampleRate)
         enforceHighBandIsolation(sections: &sections, intensity: intensity, sampleRate: sampleRate)
+        enforceCombinedCutCap(sections: &sections, intensity: intensity, sampleRate: sampleRate)
         sections.sort { $0.frequencyHz < $1.frequencyHz }
 
         let makeupDB = LoudnessMatcher.computeMakeupGainDB(sections: sections, sampleRate: sampleRate)
@@ -261,14 +264,23 @@ public enum PEQSolver {
         respGrid: [Double],
         targetGrid: [Double],
         grid: [Double],
+        intensity: CalibrationIntensity,
         sampleRate: Double
     ) -> Double {
         var cost = 0.0
+        let combinedCap = intensity.maxCombinedCutDB
         for i in 0..<grid.count {
-            let hPred = respGrid[i] + combinedMagnitudeDB(of: sections, at: grid[i], sampleRate: sampleRate)
-            let over = max(0.0, hPred - targetGrid[i])
-            let under = max(0.0, targetGrid[i] - hPred - 1.5)
-            cost += over * over + 0.5 * under * under
+            let filterDB = combinedMagnitudeDB(of: sections, at: grid[i], sampleRate: sampleRate)
+            let hPred = respGrid[i] + filterDB
+            let underCut = max(0.0, hPred - targetGrid[i])
+            let preExistingDip = max(0.0, targetGrid[i] - respGrid[i])
+            let currentDip = max(0.0, targetGrid[i] - hPred)
+            let overCut = max(0.0, currentDip - preExistingDip)
+            cost += underCut * underCut + overCutPenaltyWeight * overCut * overCut
+            if filterDB < combinedCap {
+                let excessCut = combinedCap - filterDB
+                cost += 120.0 * excessCut * excessCut
+            }
         }
         // Softly penalize 400 Hz+ timbre shift exceeding 0.45 dB
         for fCheck in [400.0, 500.0, 800.0] {
@@ -294,7 +306,7 @@ public enum PEQSolver {
         while rightIdx < grid.count - 1 && excess[rightIdx] > halfHeight { rightIdx += 1 }
         let bw = max(grid[rightIdx] - grid[leftIdx], grid[peakIndex] / maxQ)
         let qEst = grid[peakIndex] / bw
-        return min(maxQ, max(1.2, qEst))
+        return min(maxQ, max(minQ, qEst))
     }
 
     private static func coordinateDescent(
@@ -310,11 +322,13 @@ public enum PEQSolver {
         let gSteps: [Double] = [-1.5, 1.5, -0.5, 0.5]
         let qSteps: [Double] = [0.80, 1.25, 0.90, 1.12]
 
+        let stageCap = max(intensity.maxCutDB, intensity.maxCombinedCutDB)
         var bestCost = objective(
             sections: sections,
             respGrid: respGrid,
             targetGrid: targetGrid,
             grid: grid,
+            intensity: intensity,
             sampleRate: sampleRate
         )
 
@@ -324,21 +338,21 @@ public enum PEQSolver {
                     let cur = sections[idx]
                     let candF = min(maxFilterHz, max(minFilterHz, cur.frequencyHz * mult))
                     sections[idx] = BiquadSection(id: cur.id, frequencyHz: candF, gainDB: cur.gainDB, q: cur.q)
-                    let c = objective(sections: sections, respGrid: respGrid, targetGrid: targetGrid, grid: grid, sampleRate: sampleRate)
+                    let c = objective(sections: sections, respGrid: respGrid, targetGrid: targetGrid, grid: grid, intensity: intensity, sampleRate: sampleRate)
                     if c < bestCost { bestCost = c } else { sections[idx] = cur }
                 }
                 for deltaG in gSteps {
                     let cur = sections[idx]
-                    let candG = min(0.0, max(intensity.maxCutDB, cur.gainDB + deltaG))
+                    let candG = min(0.0, max(stageCap, cur.gainDB + deltaG))
                     sections[idx] = BiquadSection(id: cur.id, frequencyHz: cur.frequencyHz, gainDB: candG, q: cur.q)
-                    let c = objective(sections: sections, respGrid: respGrid, targetGrid: targetGrid, grid: grid, sampleRate: sampleRate)
+                    let c = objective(sections: sections, respGrid: respGrid, targetGrid: targetGrid, grid: grid, intensity: intensity, sampleRate: sampleRate)
                     if c < bestCost { bestCost = c } else { sections[idx] = cur }
                 }
                 for multQ in qSteps {
                     let cur = sections[idx]
                     let candQ = min(intensity.maxQ, max(minQ, cur.q * multQ))
                     sections[idx] = BiquadSection(id: cur.id, frequencyHz: cur.frequencyHz, gainDB: cur.gainDB, q: candQ)
-                    let c = objective(sections: sections, respGrid: respGrid, targetGrid: targetGrid, grid: grid, sampleRate: sampleRate)
+                    let c = objective(sections: sections, respGrid: respGrid, targetGrid: targetGrid, grid: grid, intensity: intensity, sampleRate: sampleRate)
                     if c < bestCost { bestCost = c } else { sections[idx] = cur }
                 }
             }
@@ -370,8 +384,62 @@ public enum PEQSolver {
         return Array(sorted.prefix(intensity.maxStages))
     }
 
+    /// Enforces `q >= minQ` and hard-caps combined cascaded attenuation across 25–300 Hz
+    /// to `intensity.maxCombinedCutDB` (-5.0 / -7.5 / -10.5 dB).
+    public static func enforceCombinedCutCap(
+        sections: inout [BiquadSection],
+        intensity: CalibrationIntensity,
+        sampleRate: Double = 48_000.0
+    ) {
+        guard !sections.isEmpty else { return }
+        let capDB = intensity.maxCombinedCutDB
+        let stageMinGain = max(intensity.maxCutDB, capDB)
+
+        for i in sections.indices {
+            let s = sections[i]
+            let clampedQ = min(intensity.maxQ, max(minQ, s.q))
+            let clampedG = min(0.0, max(stageMinGain, s.gainDB))
+            sections[i] = BiquadSection(id: s.id, frequencyHz: s.frequencyHz, gainDB: clampedG, q: clampedQ)
+        }
+
+        var checkFreqs = Deconvolver.canonicalFrequencyGrid(count: 256, minHz: minFilterHz, maxHz: maxFilterHz)
+        for s in sections {
+            checkFreqs.append(min(maxFilterHz, max(minFilterHz, s.frequencyHz)))
+        }
+
+        for _ in 0..<24 {
+            var worstFreq = minFilterHz
+            var minCombined = 0.0
+            for f in checkFreqs {
+                let mag = combinedMagnitudeDB(of: sections, at: f, sampleRate: sampleRate)
+                if mag < minCombined {
+                    minCombined = mag
+                    worstFreq = f
+                }
+            }
+            if minCombined >= capDB - 1e-4 {
+                break
+            }
+
+            let excess = capDB - minCombined // positive dB to pull back
+            let contribs = sections.map { min(0.0, magnitudeDB(of: $0, at: worstFreq, sampleRate: sampleRate)) }
+            let sumC = contribs.reduce(0.0, +)
+            guard sumC < -1e-9 else { break }
+
+            for i in sections.indices {
+                let c = contribs[i]
+                guard c < -1e-6 else { continue }
+                let share = c / sumC
+                let pullBack = excess * share * 1.05
+                let s = sections[i]
+                let newGain = min(0.0, s.gainDB + pullBack)
+                sections[i] = BiquadSection(id: s.id, frequencyHz: s.frequencyHz, gainDB: newGain, q: s.q)
+            }
+        }
+    }
+
     /// Guarantees combined filter shift at >= 400 Hz never exceeds 0.5 dB.
-    private static func enforceHighBandIsolation(
+    public static func enforceHighBandIsolation(
         sections: inout [BiquadSection],
         intensity: CalibrationIntensity,
         sampleRate: Double

@@ -292,7 +292,10 @@ public final class LocalMicCapture: AudioCaptureProvider, @unchecked Sendable {
 
     public func record(durationSeconds: Double, phase: LanMicPhase) async throws -> CapturedAudioBuffer {
         _ = phase
-        try await prepare()
+        let cachedDevice = stateLock.withLock { resolvedDevice }
+        if cachedDevice == nil {
+            try await prepare()
+        }
 
         let target = try stateLock.withLock { () -> AudioDeviceDescriptor in
             if let cached = resolvedDevice {

@@ -196,6 +196,80 @@ struct ClosedLoopRefinerTests {
         #expect(outcome.report.peakExcessAfterDB < outcome.report.peakExcessBeforeDB - 4.0)
     }
 
+    @Test("ClosedLoopRefiner rejects -40 dB full-band B-state level drop without creating fake bass trap")
+    func rejectsSevereMidbandLevelDrop() async throws {
+        let grid = Deconvolver.canonicalFrequencyGrid()
+        let magsA = grid.map { f in 9.5 * exp(-pow(log2(f / 88.9) / 0.14, 2.0)) }
+        let curveA = FrequencyResponseCurve(frequenciesHz: grid, magnitudesDB: magsA)
+        let solved = PEQSolver.solve(response: curveA, intensity: .standard)
+
+        let outcome = try await ClosedLoopRefiner.verifyAndRefine(
+            H_A_center: curveA,
+            H_A_avg: curveA,
+            targetCurve: solved.targetCurve,
+            initialPreset: solved.preset,
+            intensity: .standard
+        ) { preset in
+            // Simulate -40.6 dB full-band level drop during B-state sweep
+            let magsB = grid.map { f in
+                let a = curveA.magnitudeDB(at: f) ?? 0.0
+                let eq = PEQSolver.combinedMagnitudeDB(of: preset.sections, at: f)
+                return a + eq - 40.6
+            }
+            return FrequencyResponseCurve(frequenciesHz: grid, magnitudesDB: magsB)
+        }
+
+        #expect(!outcome.report.verified)
+        #expect(!outcome.report.flatRoomBypass)
+        let reason = try #require(outcome.report.failureReason)
+        #expect(reason.contains("偏移"))
+        #expect(reason.contains("麦克风") || reason.contains("音量"))
+        // Must not project -40 dB drop into a fake bass trap on H_B_est
+        #expect(outcome.report.H_B_est == curveA)
+    }
+
+    @Test("ClosedLoopRefiner aligns small +-2 dB midband drift without creating fake bass trap")
+    func alignsSmallMidbandDriftWithoutFakeBassTrap() async throws {
+        let grid = Deconvolver.canonicalFrequencyGrid()
+        let magsA = grid.map { f in 9.0 * exp(-pow(log2(f / 88.9) / 0.14, 2.0)) }
+        let curveA = FrequencyResponseCurve(frequenciesHz: grid, magnitudesDB: magsA)
+        let solved = PEQSolver.solve(response: curveA, intensity: .standard)
+
+        for driftDB in [-2.0, 2.0] {
+            let outcome = try await ClosedLoopRefiner.verifyAndRefine(
+                H_A_center: curveA,
+                H_A_avg: curveA,
+                targetCurve: solved.targetCurve,
+                initialPreset: solved.preset,
+                intensity: .standard,
+                maxRounds: 1
+            ) { preset in
+                let magsB = grid.map { f in
+                    let a = curveA.magnitudeDB(at: f) ?? 0.0
+                    let eq = PEQSolver.combinedMagnitudeDB(of: preset.sections, at: f)
+                    return a + eq + driftDB
+                }
+                return FrequencyResponseCurve(frequenciesHz: grid, magnitudesDB: magsB)
+            }
+
+            #expect(outcome.report.verified)
+            #expect(outcome.report.failureReason == nil)
+            // Untouched midband (400 Hz - 2 kHz) must remain aligned to H_A_avg
+            for fMid in [400.0, 600.0, 1_000.0, 2_000.0] {
+                let aVal = curveA.magnitudeDB(at: fMid) ?? 0.0
+                let bEstVal = outcome.report.H_B_est.magnitudeDB(at: fMid) ?? 0.0
+                #expect(abs(bEstVal - aVal) < 0.35)
+            }
+            // 160-280 Hz region must reflect true filter effect without fake -2 dB trap
+            for fUpperBass in [160.0, 200.0, 240.0, 280.0] {
+                let aVal = curveA.magnitudeDB(at: fUpperBass) ?? 0.0
+                let eqVal = PEQSolver.combinedMagnitudeDB(of: solved.preset.sections, at: fUpperBass)
+                let bEstVal = outcome.report.H_B_est.magnitudeDB(at: fUpperBass) ?? 0.0
+                #expect(abs(bEstVal - (aVal + eqVal)) < 0.35)
+            }
+        }
+    }
+
     // MARK: - Synthetic Room Simulator
 
     private func simulateRoomResponse(
