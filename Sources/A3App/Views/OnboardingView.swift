@@ -1,0 +1,286 @@
+import AcousticDSP
+import SwiftUI
+
+/// Renders S0 (first-run dual-step permissions) and S0b (silent stream recovery card).
+public struct OnboardingView: View {
+    @ObservedObject var viewModel: AppViewModel
+    let isSilentTapRecovery: Bool
+
+    public init(viewModel: AppViewModel, isSilentTapRecovery: Bool) {
+        self.viewModel = viewModel
+        self.isSilentTapRecovery = isSilentTapRecovery
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: DesignTokens.cardSpacing) {
+            if isSilentTapRecovery {
+                silentTapRecoveryContent
+            } else {
+                permissionsOnboardingContent
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    // MARK: - S0 Permissions Onboarding
+
+    private var permissionsOnboardingContent: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Image(systemName: "waveform.circle.fill")
+                        .font(.system(size: 20))
+                        .foregroundStyle(DesignTokens.accentCalibrated)
+                    Text(A3Constants.appDisplayName)
+                        .font(DesignTokens.fontCardTitle)
+                        .foregroundStyle(DesignTokens.textSecondary)
+                }
+
+                Text("只需两步，准备开始校准")
+                    .font(DesignTokens.fontPageTitle)
+                    .foregroundStyle(DesignTokens.textPrimary)
+
+                Text("不需要安装驱动，也不会修改系统文件，退出软件即刻恢复原声。")
+                    .font(DesignTokens.fontBody)
+                    .foregroundStyle(DesignTokens.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            VStack(spacing: DesignTokens.cardSpacing) {
+                permissionCard(
+                    stepNumber: "1",
+                    icon: "speaker.wave.2.fill",
+                    title: "声音优化权限",
+                    subtitle: "允许软件接收并优化播放给音箱的声音",
+                    isGranted: viewModel.audioCaptureGranted,
+                    actionLabel: "去授权"
+                ) {
+                    viewModel.requestAudioCapturePermission()
+                }
+
+                permissionCard(
+                    stepNumber: "2",
+                    icon: "mic.fill",
+                    title: "麦克风收音权限",
+                    subtitle: "仅在测音时听取房间声音，不录音、不上传",
+                    isGranted: viewModel.microphoneGranted || viewModel.skippedMacMicrophoneForPhone,
+                    grantedText: viewModel.skippedMacMicrophoneForPhone ? "将用手机扫码" : "已就绪",
+                    actionLabel: "去授权"
+                ) {
+                    Task { await viewModel.requestMicrophonePermission() }
+                }
+            }
+
+            if !viewModel.microphoneGranted && !viewModel.skippedMacMicrophoneForPhone {
+                Button {
+                    viewModel.skipMacMicrophoneForPhone()
+                } label: {
+                    Text("我用手机扫码测音，暂不开启 Mac 麦")
+                        .font(DesignTokens.fontCaptionMedium)
+                        .foregroundStyle(DesignTokens.accentCalibrated)
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 2)
+            }
+
+            Spacer(minLength: 12)
+
+            VStack(spacing: 10) {
+                Button {
+                    viewModel.completeOnboardingIfReady()
+                } label: {
+                    Text("下一步")
+                        .font(DesignTokens.fontBodySemibold)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: DesignTokens.primaryButtonHeight)
+                        .foregroundStyle(Color.white)
+                        .background(
+                            RoundedRectangle(cornerRadius: DesignTokens.controlCornerRadius, style: .continuous)
+                                .fill(
+                                    viewModel.isOnboardingReady
+                                        ? DesignTokens.accentCalibrated
+                                        : DesignTokens.accentCalibrated.opacity(0.45)
+                                )
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(!viewModel.isOnboardingReady)
+
+                Text("所有声音处理均在本机实时完成，绝不录制或上传任何音频")
+                    .font(DesignTokens.fontCaption)
+                    .foregroundStyle(DesignTokens.textSecondary)
+            }
+        }
+    }
+
+    private func permissionCard(
+        stepNumber: String,
+        icon: String,
+        title: String,
+        subtitle: String,
+        isGranted: Bool,
+        grantedText: String = "已就绪",
+        actionLabel: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 14) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(
+                        isGranted
+                            ? DesignTokens.accentCalibrated.opacity(0.14)
+                            : DesignTokens.surfaceControl
+                    )
+                    .frame(width: 42, height: 42)
+                Image(systemName: icon)
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(isGranted ? DesignTokens.accentCalibrated : DesignTokens.textPrimary)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text("步骤 \(stepNumber)")
+                        .font(DesignTokens.fontCaptionMedium)
+                        .foregroundStyle(DesignTokens.textSecondary)
+                        .monospacedDigit()
+                    Text(title)
+                        .font(DesignTokens.fontCardTitle)
+                        .foregroundStyle(DesignTokens.textPrimary)
+                }
+                Text(subtitle)
+                    .font(DesignTokens.fontCaption)
+                    .foregroundStyle(DesignTokens.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 8)
+
+            if isGranted {
+                HStack(spacing: 4) {
+                    Image(systemName: "checkmark.circle.fill")
+                    Text(grantedText)
+                }
+                .font(DesignTokens.fontCaptionMedium)
+                .foregroundStyle(DesignTokens.accentCalibrated)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    Capsule()
+                        .fill(DesignTokens.accentCalibrated.opacity(0.12))
+                )
+            } else {
+                Button(action: action) {
+                    Text(actionLabel)
+                        .font(DesignTokens.fontBodyMedium)
+                        .foregroundStyle(Color.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(
+                            RoundedRectangle(cornerRadius: DesignTokens.smallCornerRadius, style: .continuous)
+                                .fill(DesignTokens.accentCalibrated)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .frame(minHeight: 74)
+        .a3Card()
+    }
+
+    // MARK: - S0b Silent Tap Recovery
+
+    private var silentTapRecoveryContent: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Spacer(minLength: 10)
+
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(spacing: 10) {
+                    ZStack {
+                        Circle()
+                            .fill(DesignTokens.statusWarning.opacity(0.16))
+                            .frame(width: 40, height: 40)
+                        Image(systemName: "lock.shield.fill")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(DesignTokens.statusWarning)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("系统暂未放行声音权限")
+                            .font(DesignTokens.fontCaptionMedium)
+                            .foregroundStyle(DesignTokens.statusWarning)
+                        Text("还差一步：在系统设置中勾选「A3 声学校准」")
+                            .font(DesignTokens.fontCardTitle)
+                            .foregroundStyle(DesignTokens.textPrimary)
+                    }
+                }
+
+                Text("系统目前正在保护音频输出，勾选后就能实时优化你的音箱声音。")
+                    .font(DesignTokens.fontBody)
+                    .foregroundStyle(DesignTokens.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                VStack(alignment: .leading, spacing: 12) {
+                    recoveryStepRow(index: 1, text: "点击下方按钮打开「隐私与安全性 › 系统录音」。")
+                    recoveryStepRow(index: 2, text: "在列表中打开「A3 声学校准」右侧开关（若系统提示重新打开应用，点击「退出并重新打开」即可）。")
+                    recoveryStepRow(index: 3, text: "回到这里点击「我已勾选，重新检测」。")
+                }
+                .padding(.vertical, 4)
+
+                VStack(spacing: 10) {
+                    Button {
+                        viewModel.openAudioCaptureSystemSettings()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "gearshape.fill")
+                            Text("打开系统设置")
+                        }
+                        .font(DesignTokens.fontBodySemibold)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: DesignTokens.primaryButtonHeight)
+                        .foregroundStyle(Color.white)
+                        .background(
+                            RoundedRectangle(cornerRadius: DesignTokens.controlCornerRadius, style: .continuous)
+                                .fill(DesignTokens.statusWarning)
+                        )
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        Task { await viewModel.recheckSilentTapRecovery() }
+                    } label: {
+                        Text("我已勾选，重新检测")
+                            .font(DesignTokens.fontBodyMedium)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 38)
+                            .foregroundStyle(DesignTokens.textPrimary)
+                            .background(
+                                RoundedRectangle(cornerRadius: DesignTokens.controlCornerRadius, style: .continuous)
+                                    .fill(DesignTokens.surfaceControl)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .a3Card(borderColor: DesignTokens.statusWarning.opacity(0.65), borderWidth: 1.2)
+
+            Spacer(minLength: 10)
+        }
+    }
+
+    private func recoveryStepRow(index: Int, text: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Text("\(index)")
+                .font(DesignTokens.fontCaptionMedium)
+                .monospacedDigit()
+                .foregroundStyle(DesignTokens.statusWarning)
+                .frame(width: 22, height: 22)
+                .background(
+                    Circle()
+                        .fill(DesignTokens.statusWarning.opacity(0.14))
+                )
+            Text(text)
+                .font(DesignTokens.fontBody)
+                .foregroundStyle(DesignTokens.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}

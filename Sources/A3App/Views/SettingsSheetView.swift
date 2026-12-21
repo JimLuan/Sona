@@ -1,0 +1,229 @@
+import AcousticDSP
+import AudioEngine
+import SwiftUI
+
+/// Settings modal sheet (440x460pt) for speaker auto-binding, launch at login, restore original sound, and full uninstall.
+public struct SettingsSheetView: View {
+    @ObservedObject var viewModel: AppViewModel
+    @Environment(\.dismiss) private var dismiss
+
+    public init(viewModel: AppViewModel) {
+        self.viewModel = viewModel
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text("设置与安全还原")
+                    .font(DesignTokens.fontCardTitle)
+                    .foregroundStyle(DesignTokens.textPrimary)
+                Spacer()
+                Button("完成") {
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(DesignTokens.accentCalibrated)
+                .controlSize(.small)
+            }
+
+            // Section 1: Output Device Auto-Binding
+            VStack(alignment: .leading, spacing: 12) {
+                Text("音箱自动绑定")
+                    .font(DesignTokens.fontBodySemibold)
+                    .foregroundStyle(DesignTokens.textPrimary)
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("已绑定音箱")
+                            .font(DesignTokens.fontCaption)
+                            .foregroundStyle(DesignTokens.textSecondary)
+                        Text(viewModel.boundDeviceName)
+                            .font(DesignTokens.fontBodyMedium)
+                            .foregroundStyle(DesignTokens.textPrimary)
+                    }
+                    Spacer()
+                    Menu("更换音箱") {
+                        ForEach(viewModel.availableOutputDevices) { device in
+                            Button(device.name) {
+                                Task { await viewModel.rebindOutputDevice(device) }
+                            }
+                        }
+                    }
+                    .controlSize(.small)
+                }
+
+                Divider()
+
+                Toggle(isOn: Binding(
+                    get: { viewModel.autoEnableOnConnect },
+                    set: { enabled in Task { await viewModel.setAutoEnableOnConnect(enabled) } }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("仅在连接已绑定音箱时自动开启校准")
+                            .font(DesignTokens.fontBody)
+                        Text("切换到耳机或内置扬声器时自动切回系统原声")
+                            .font(DesignTokens.fontCaption)
+                            .foregroundStyle(DesignTokens.textSecondary)
+                    }
+                }
+                .toggleStyle(.switch)
+
+                Toggle(isOn: Binding(
+                    get: { viewModel.launchAtLogin },
+                    set: { viewModel.setLaunchAtLogin($0) }
+                )) {
+                    Text("登录 macOS 时自动在菜单栏启动")
+                        .font(DesignTokens.fontBody)
+                }
+                .toggleStyle(.switch)
+            }
+            .a3Card()
+
+            // Section 2: Safe Restore & Complete Uninstall
+            VStack(alignment: .leading, spacing: 12) {
+                Text("安全还原与彻底卸载")
+                    .font(DesignTokens.fontBodySemibold)
+                    .foregroundStyle(DesignTokens.textPrimary)
+
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("一键恢复系统原声")
+                            .font(DesignTokens.fontBodyMedium)
+                            .foregroundStyle(DesignTokens.textPrimary)
+                        Text("立即停止校准并释放音频通道，保留你的校准档案")
+                            .font(DesignTokens.fontCaption)
+                            .foregroundStyle(DesignTokens.textSecondary)
+                    }
+                    Spacer()
+                    Button("恢复原声") {
+                        Task { await viewModel.restoreOriginalSound() }
+                    }
+                    .controlSize(.small)
+                }
+
+                Divider()
+
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("彻底卸载本软件")
+                            .font(DesignTokens.fontBodyMedium)
+                            .foregroundStyle(DesignTokens.statusDanger)
+                        Text("恢复原声、清理所有配置与缓存并将软件移至废纸篓")
+                            .font(DesignTokens.fontCaption)
+                            .foregroundStyle(DesignTokens.textSecondary)
+                    }
+                    Spacer()
+                    Button("彻底卸载") {
+                        viewModel.showUninstallConfirm = true
+                    }
+                    .foregroundStyle(DesignTokens.statusDanger)
+                    .controlSize(.small)
+                }
+
+                if let status = viewModel.uninstallStatusMessage {
+                    Text(status)
+                        .font(DesignTokens.fontCaption)
+                        .foregroundStyle(DesignTokens.accentCalibrated)
+                }
+            }
+            .a3Card()
+
+            Spacer(minLength: 4)
+        }
+        .padding(20)
+        .frame(width: 440, height: 460)
+        .background(DesignTokens.surfaceCanvas)
+        .sheet(isPresented: $viewModel.showUninstallConfirm) {
+            uninstallConfirmSheet
+        }
+    }
+
+    private var uninstallConfirmSheet: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("确定要彻底卸载「\(A3Constants.appDisplayName)」吗？")
+                .font(DesignTokens.fontCardTitle)
+                .foregroundStyle(DesignTokens.textPrimary)
+
+            Text("将自动执行以下 4 项清理，不留任何系统残留：")
+                .font(DesignTokens.fontBody)
+                .foregroundStyle(DesignTokens.textSecondary)
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("1. 立即关闭校准并恢复系统默认原声输出")
+                Text("2. 取消开机自动启动项")
+                Text("3. 删除本机所有校准档案、偏好设置与缓存文件")
+                Text("4. 将 \(A3Constants.appBundleName) 移至废纸篓并退出软件")
+            }
+            .font(DesignTokens.fontCaption)
+            .foregroundStyle(DesignTokens.textPrimary)
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: DesignTokens.smallCornerRadius, style: .continuous)
+                    .fill(DesignTokens.surfaceControl)
+            )
+
+            HStack {
+                Spacer()
+                Button("取消") {
+                    viewModel.showUninstallConfirm = false
+                }
+                Button("立即清理并卸载") {
+                    viewModel.showUninstallConfirm = false
+                    Task { await viewModel.performFullUninstall(recycleAppBundle: true) }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(DesignTokens.statusDanger)
+            }
+        }
+        .padding(20)
+        .frame(width: 400)
+        .background(DesignTokens.surfaceCanvas)
+    }
+}
+
+/// Lightweight help & permission check sheet triggered by the top-right "?" button.
+public struct HelpPermissionsSheetView: View {
+    @ObservedObject var viewModel: AppViewModel
+    @Environment(\.dismiss) private var dismiss
+
+    public init(viewModel: AppViewModel) {
+        self.viewModel = viewModel
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("帮助与权限检查")
+                    .font(DesignTokens.fontCardTitle)
+                Spacer()
+                Button("完成") { dismiss() }
+                    .buttonStyle(.borderedProminent)
+                    .tint(DesignTokens.accentCalibrated)
+                    .controlSize(.small)
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                Text("• 零驱动架构：所有校准都在内存实时完成，不安装任何虚拟声卡驱动。")
+                Text("• 退出即恢复：退出软件或拔掉音箱后，系统立刻恢复原声。")
+                Text("• 若校准后听不到声音变化，可检查「系统设置 › 隐私与安全性 › 系统录音」是否已勾选本软件。")
+            }
+            .font(DesignTokens.fontBody)
+            .foregroundStyle(DesignTokens.textSecondary)
+            .a3Card()
+
+            HStack {
+                Button("打开系统声音权限设置") {
+                    viewModel.openAudioCaptureSystemSettings()
+                }
+                Spacer()
+                Button("重新检测权限") {
+                    Task { await viewModel.recheckSilentTapRecovery() }
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 420)
+        .background(DesignTokens.surfaceCanvas)
+    }
+}
