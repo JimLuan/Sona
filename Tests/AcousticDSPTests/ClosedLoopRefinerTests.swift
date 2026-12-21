@@ -1,0 +1,241 @@
+import AcousticDSP
+import CRealtimeDSP
+import Foundation
+import Testing
+
+@Suite("Closed-Loop A/B Verification & Residual Refinement Tests")
+struct ClosedLoopRefinerTests {
+    @Test("Synthetic strong-standing-wave room passes real CRealtimeDSP closed-loop verification")
+    func strongStandingWaveRoomClosedLoopSimulation() async throws {
+        let sr = 48_000.0
+        let stimulus = SweepGenerator.generateCalibrationSweep(
+            config: SweepConfiguration(sampleRate: sr)
+        )
+
+        // Synthetic room modes: +11 dB @ 63 Hz, +8 dB @ 125 Hz, deep -9 dB null @ 95 Hz
+        let roomA = simulateRoomResponse(signal: stimulus.fullSignal, sampleRate: sr, offsetDB: 0.0)
+        let roomLeft = simulateRoomResponse(signal: stimulus.fullSignal, sampleRate: sr, offsetDB: -1.0)
+        let roomRight = simulateRoomResponse(signal: stimulus.fullSignal, sampleRate: sr, offsetDB: 1.0)
+
+        let deconvCenter = Deconvolver.deconvolve(recording: roomA, recordingSampleRate: sr, stimulus: stimulus)
+        let deconvLeft = Deconvolver.deconvolve(recording: roomLeft, recordingSampleRate: sr, stimulus: stimulus)
+        let deconvRight = Deconvolver.deconvolve(recording: roomRight, recordingSampleRate: sr, stimulus: stimulus)
+
+        let points = [
+            MeasurementPoint(position: .center, curve: deconvCenter.curve, snrDB: deconvCenter.snrDB, psnrDB: deconvCenter.psnrDB, coherence20To300Hz: deconvCenter.coherence20To300Hz),
+            MeasurementPoint(position: .left, curve: deconvLeft.curve, snrDB: deconvLeft.snrDB, psnrDB: deconvLeft.psnrDB, coherence20To300Hz: deconvLeft.coherence20To300Hz),
+            MeasurementPoint(position: .right, curve: deconvRight.curve, snrDB: deconvRight.snrDB, psnrDB: deconvRight.psnrDB, coherence20To300Hz: deconvRight.coherence20To300Hz),
+        ]
+        let spatial = try #require(Deconvolver.spatialPowerAverage(points: points))
+        let solved = PEQSolver.solve(response: spatial.H_A_avg, intensity: .standard, sampleRate: sr)
+
+        // Run closed-loop verification through real CRealtimeDSP kernel!
+        let outcome = try await ClosedLoopRefiner.verifyAndRefine(
+            H_A_center: spatial.H_A_center,
+            H_A_avg: spatial.H_A_avg,
+            targetCurve: solved.targetCurve,
+            initialPreset: solved.preset,
+            intensity: .standard,
+            sampleRate: sr,
+            maxRounds: 2
+        ) { verificationPreset in
+            // Verify frozen-spec-addendum P0-2: makeup gain MUST be 0 during closed-loop B sweep
+            #expect(verificationPreset.makeupGainDB == 0.0)
+
+            let ctx = try #require(a3_dsp_create(sr))
+            defer { a3_dsp_destroy(ctx) }
+            var bank = PEQSolver.makeFilterBank(
+                from: verificationPreset,
+                sampleRate: sr,
+                isClosedLoopVerification: true
+            )
+            #expect(a3_dsp_publish_bank(ctx, &bank))
+            a3_dsp_set_ab_mode(ctx, 1)
+            a3_dsp_set_loudness_align(ctx, 0)
+
+            // Warm up 30 ms fade with silence so sweep starts cleanly in B mode
+            let warmup = [Float](repeating: 0.0, count: 2048)
+            var wOutL = [Float](repeating: 0.0, count: 2048)
+            var wOutR = [Float](repeating: 0.0, count: 2048)
+            a3_dsp_process_planar(ctx, warmup, warmup, &wOutL, &wOutR, 2048)
+
+            let total = stimulus.fullSignal.count
+            var dspOutL = [Float](repeating: 0.0, count: total)
+            var dspOutR = [Float](repeating: 0.0, count: total)
+            stimulus.fullSignal.withUnsafeBufferPointer { buf in
+                a3_dsp_start_injection(ctx, buf.baseAddress!, UInt64(total), 1, 0)
+                a3_dsp_process_planar(ctx, nil, nil, &dspOutL, &dspOutR, UInt32(total))
+            }
+
+            let roomB = simulateRoomResponse(signal: dspOutL, sampleRate: sr, offsetDB: 0.0)
+            return Deconvolver.deconvolve(
+                recording: roomB,
+                recordingSampleRate: sr,
+                stimulus: stimulus
+            ).curve
+        }
+
+        #expect(outcome.report.verified)
+        #expect(!outcome.report.flatRoomBypass)
+        #expect(outcome.report.failureReason == nil)
+        #expect(outcome.report.effectivePeakReductionDB <= -1.5)
+        #expect(outcome.report.peakExcessAfterDB < outcome.report.peakExcessBeforeDB)
+        #expect(outcome.report.stdDevAfterDB < outcome.report.stdDevBeforeDB)
+        #expect(outcome.report.midHighDeltaDB < 0.6)
+        #expect(outcome.report.convergedRounds >= 1 && outcome.report.convergedRounds <= 2)
+        // Final audition preset restores loudness alignment makeup gain
+        #expect(outcome.finalPreset.makeupGainDB > 0.0)
+        for s in outcome.finalPreset.sections {
+            #expect(s.gainDB <= 0.0)
+        }
+    }
+
+    @Test("ClosedLoopRefiner rejects broken physical DSP path when B-state shows no reduction")
+    func brokenPhysicalLinkFailsVerificationGate() async throws {
+        let grid = Deconvolver.canonicalFrequencyGrid()
+        let mags = grid.map { f in 10.0 * exp(-pow(log2(f / 65.0) / 0.14, 2.0)) }
+        let curveA = FrequencyResponseCurve(frequenciesHz: grid, magnitudesDB: mags)
+        let solved = PEQSolver.solve(response: curveA, intensity: .standard)
+
+        let outcome = try await ClosedLoopRefiner.verifyAndRefine(
+            H_A_center: curveA,
+            H_A_avg: curveA,
+            targetCurve: solved.targetCurve,
+            initialPreset: solved.preset,
+            intensity: .standard
+        ) { _ in
+            // Simulate bypassed DSP: H_B_center is identical to H_A_center
+            return curveA
+        }
+
+        #expect(!outcome.report.verified)
+        #expect(!outcome.report.flatRoomBypass)
+        #expect(outcome.report.failureReason != nil)
+        #expect(abs(outcome.report.effectivePeakReductionDB) < 0.5)
+    }
+
+    @Test("Flat room bypass skips cut-ratio gate and checks |H_B_center - H_A_center| < 1.5 dB")
+    func flatRoomBypassBoundary() async throws {
+        let grid = Deconvolver.canonicalFrequencyGrid()
+        let flatMags = grid.map { f -> Double in
+            f >= 300.0 ? 0.0 : 0.8 * log2(300.0 / max(f, 40.0))
+        }
+        let flatCurve = FrequencyResponseCurve(frequenciesHz: grid, magnitudesDB: flatMags)
+        let solved = PEQSolver.solve(response: flatCurve, intensity: .standard)
+
+        // Pass case: measurement drift within 0.4 dB
+        let passOutcome = try await ClosedLoopRefiner.verifyAndRefine(
+            H_A_center: flatCurve,
+            H_A_avg: flatCurve,
+            targetCurve: solved.targetCurve,
+            initialPreset: solved.preset,
+            intensity: .standard
+        ) { _ in
+            FrequencyResponseCurve(
+                frequenciesHz: grid,
+                magnitudesDB: flatMags.map { $0 + 0.4 }
+            )
+        }
+        #expect(passOutcome.report.flatRoomBypass)
+        #expect(passOutcome.report.verified)
+        #expect(passOutcome.report.convergedRounds == 1)
+
+        // Fail case: unexpected 2.2 dB jump (> 1.5 dB limit)
+        let failOutcome = try await ClosedLoopRefiner.verifyAndRefine(
+            H_A_center: flatCurve,
+            H_A_avg: flatCurve,
+            targetCurve: solved.targetCurve,
+            initialPreset: solved.preset,
+            intensity: .standard
+        ) { _ in
+            FrequencyResponseCurve(
+                frequenciesHz: grid,
+                magnitudesDB: flatMags.map { $0 + 2.2 }
+            )
+        }
+        #expect(failOutcome.report.flatRoomBypass)
+        #expect(!failOutcome.report.verified)
+        #expect(failOutcome.report.failureReason != nil)
+    }
+
+    @Test("Damped residual refinement converges under-cut response in round 2")
+    func dampedResidualRefinementConvergesInRoundTwo() async throws {
+        let grid = Deconvolver.canonicalFrequencyGrid()
+        // Strong +9 dB peak at 70 Hz
+        let magsA = grid.map { f in 9.0 * exp(-pow(log2(f / 70.0) / 0.14, 2.0)) }
+        let curveA = FrequencyResponseCurve(frequenciesHz: grid, magnitudesDB: magsA)
+        let target = PEQSolver.buildTargetCurve(from: curveA)
+        // Intentionally under-cut initial preset (-4.0 dB instead of ~ -7.5 dB)
+        let underCutPreset = FilterPreset(
+            intensity: .standard,
+            sections: [BiquadSection(frequencyHz: 70.0, gainDB: -4.0, q: 3.8)],
+            makeupGainDB: 0.3
+        )
+
+        let outcome = try await ClosedLoopRefiner.verifyAndRefine(
+            H_A_center: curveA,
+            H_A_avg: curveA,
+            targetCurve: target,
+            initialPreset: underCutPreset,
+            intensity: .standard,
+            maxRounds: 2
+        ) { preset in
+            let magsB = grid.map { f in
+                let a = curveA.magnitudeDB(at: f) ?? 0.0
+                let eq = PEQSolver.combinedMagnitudeDB(of: preset.sections, at: f)
+                return a + eq
+            }
+            return FrequencyResponseCurve(frequenciesHz: grid, magnitudesDB: magsB)
+        }
+
+        #expect(outcome.report.verified)
+        #expect(outcome.report.convergedRounds == 2)
+        // Round 2 deepened the 70 Hz cut beyond -4.0 dB
+        let refinedGain = outcome.finalPreset.sections.first?.gainDB ?? 0.0
+        #expect(refinedGain < -5.5)
+        #expect(outcome.report.peakExcessAfterDB < outcome.report.peakExcessBeforeDB - 4.0)
+    }
+
+    // MARK: - Synthetic Room Simulator
+
+    private func simulateRoomResponse(
+        signal: [Float],
+        sampleRate: Double,
+        offsetDB: Double
+    ) -> [Float] {
+        var x = signal
+        x = applyBiquad(x, frequencyHz: 63.0, gainDB: 11.0 + offsetDB, q: 4.5, sampleRate: sampleRate)
+        x = applyBiquad(x, frequencyHz: 125.0, gainDB: 8.0 - offsetDB * 0.5, q: 4.2, sampleRate: sampleRate)
+        x = applyBiquad(x, frequencyHz: 95.0, gainDB: -9.0, q: 6.0, sampleRate: sampleRate)
+        return x
+    }
+
+    private func applyBiquad(
+        _ signal: [Float],
+        frequencyHz: Double,
+        gainDB: Double,
+        q: Double,
+        sampleRate: Double
+    ) -> [Float] {
+        let a = pow(10.0, gainDB / 40.0)
+        let w0 = 2.0 * .pi * frequencyHz / sampleRate
+        let alpha = sin(w0) / (2.0 * q)
+        let a0 = 1.0 + alpha / a
+        let b0 = (1.0 + alpha * a) / a0
+        let b1 = (-2.0 * cos(w0)) / a0
+        let b2 = (1.0 - alpha * a) / a0
+        let a1 = (-2.0 * cos(w0)) / a0
+        let a2 = (1.0 - alpha / a) / a0
+
+        var z1 = 0.0, z2 = 0.0
+        var out = [Float](repeating: 0.0, count: signal.count)
+        for i in 0..<signal.count {
+            let v = Double(signal[i])
+            let y = b0 * v + z1
+            z1 = b1 * v - a1 * y + z2
+            z2 = b2 * v - a2 * y
+            out[i] = Float(y)
+        }
+        return out
+    }
+}

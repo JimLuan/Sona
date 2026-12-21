@@ -1,0 +1,232 @@
+import AcousticDSP
+import CRealtimeDSP
+import Foundation
+import Testing
+
+@Suite("AcousticDSP Signal, Gate & PEQ Solver Tests")
+struct AcousticDSPTests {
+    @Test("SweepGenerator creates 4.45 s dual-chirp log sweep and -18 dBFS pink noise check")
+    func sweepAndPinkNoiseSpecifications() {
+        let stimulus = SweepGenerator.generateCalibrationSweep()
+        #expect(abs(stimulus.config.totalDurationSeconds - 4.45) < 1e-6)
+        #expect(stimulus.fullSignal.count == stimulus.config.totalSamples)
+        #expect(stimulus.inverseFilter.count == stimulus.logSweep.count)
+
+        let pink = SweepGenerator.generatePinkNoiseCheck(durationSeconds: 1.0, sampleRate: 48_000.0)
+        #expect(pink.count == 48_000)
+        let rmsDB = SignalQualityGate.rmsDBFS(pink)
+        let peakDB = SignalQualityGate.peakDBFS(pink)
+        #expect(abs(rmsDB - (-18.0)) < 0.5)
+        #expect(peakDB < -0.5)
+    }
+
+    @Test("Farina inverse filter is normalized to 0 dB direct-through and aligns delayed recordings")
+    func farinaDirectThroughZeroDBAndDelayAlignment() {
+        let stimulus = SweepGenerator.generateCalibrationSweep()
+        let delaySamples = 1_200
+        var delayed = [Float](repeating: 0.0, count: delaySamples)
+        delayed.append(contentsOf: stimulus.fullSignal)
+        delayed.append(contentsOf: [Float](repeating: 0.0, count: 4_800))
+
+        let res = Deconvolver.deconvolve(
+            recording: delayed,
+            recordingSampleRate: 48_000.0,
+            stimulus: stimulus,
+            enableClockDriftCorrection: true,
+            applyBuiltInMicCompensation: false
+        )
+
+        #expect(abs(res.leadChirpLagSamples - (stimulus.config.leadChirpStartOffset + delaySamples)) <= 2)
+        for freq in [100.0, 250.0, 1_000.0, 4_000.0] {
+            let mag = res.curve.magnitudeDB(at: freq) ?? -99.0
+            #expect(abs(mag) < 0.75)
+        }
+        #expect(res.snrDB >= 30.0)
+        #expect(res.psnrDB >= 30.0)
+        #expect(res.coherence20To300Hz >= 0.95)
+    }
+
+    @Test("Deconvolver recovers synthetic room resonance and applies 3-point spatial power average")
+    func syntheticRoomRecoveryAndSpatialAverage() {
+        let stimulus = SweepGenerator.generateCalibrationSweep()
+        // Build a synthetic room with a +8 dB peaking resonance at 75 Hz
+        let roomResonance = applyPeakingBiquad(
+            signal: stimulus.fullSignal,
+            frequencyHz: 75.0,
+            gainDB: 8.0,
+            q: 4.5,
+            sampleRate: 48_000.0
+        )
+
+        let centerDeconv = Deconvolver.deconvolve(
+            recording: roomResonance,
+            recordingSampleRate: 48_000.0,
+            stimulus: stimulus
+        )
+        let peak75 = centerDeconv.curve.magnitudeDB(at: 75.0) ?? 0.0
+        let ref1k = centerDeconv.curve.magnitudeDB(at: 1_000.0) ?? 0.0
+        #expect(abs((peak75 - ref1k) - 8.0) < 1.5)
+
+        // Spatial 3-point average must preserve H_A_center verbatim
+        let shiftedLeft = FrequencyResponseCurve(
+            frequenciesHz: centerDeconv.curve.frequenciesHz,
+            magnitudesDB: centerDeconv.curve.magnitudesDB.map { $0 - 2.0 }
+        )
+        let shiftedRight = FrequencyResponseCurve(
+            frequenciesHz: centerDeconv.curve.frequenciesHz,
+            magnitudesDB: centerDeconv.curve.magnitudesDB.map { $0 + 2.0 }
+        )
+        let points = [
+            MeasurementPoint(position: .center, curve: centerDeconv.curve, snrDB: 40, psnrDB: 45, coherence20To300Hz: 0.99),
+            MeasurementPoint(position: .left, curve: shiftedLeft, snrDB: 40, psnrDB: 45, coherence20To300Hz: 0.99),
+            MeasurementPoint(position: .right, curve: shiftedRight, snrDB: 40, psnrDB: 45, coherence20To300Hz: 0.99),
+        ]
+        let avgResult = Deconvolver.spatialPowerAverage(points: points)
+        #expect(avgResult != nil)
+        #expect(avgResult?.H_A_center == centerDeconv.curve)
+
+        // Power average of (0, -2, +2) dB is > 0 dB (~ +0.34 dB)
+        let center1k = avgResult!.H_A_center.magnitudeDB(at: 1_000.0)!
+        let avg1k = avgResult!.H_A_avg.magnitudeDB(at: 1_000.0)!
+        #expect(abs((avg1k - center1k) - 0.34) < 0.1)
+
+        // Built-in Mac mic compensation boosts 40 Hz by +3 dB and caps at +6 dB relative to dry
+        let dryDeconv = Deconvolver.deconvolve(
+            recording: stimulus.fullSignal,
+            recordingSampleRate: 48_000.0,
+            stimulus: stimulus,
+            applyBuiltInMicCompensation: false
+        )
+        let compDeconv = Deconvolver.deconvolve(
+            recording: stimulus.fullSignal,
+            recordingSampleRate: 48_000.0,
+            stimulus: stimulus,
+            applyBuiltInMicCompensation: true
+        )
+        let delta40 = (compDeconv.curve.magnitudeDB(at: 40.0) ?? 0.0) - (dryDeconv.curve.magnitudeDB(at: 40.0) ?? 0.0)
+        let delta20 = (compDeconv.curve.magnitudeDB(at: 20.0) ?? 0.0) - (dryDeconv.curve.magnitudeDB(at: 20.0) ?? 0.0)
+        #expect(compDeconv.builtInCompensationApplied)
+        #expect(abs(delta40 - 3.0) < 0.15)
+        #expect(abs(delta20 - 6.0) < 0.15)
+    }
+
+    @Test("SignalQualityGate enforces noise floor, playback level, clipping, SNR, and coherence")
+    func signalQualityGateThresholds() {
+        let silent = [Float](repeating: 0.0, count: 4_096)
+        #expect(SignalQualityGate.evaluateNoiseFloor(samples: silent).issue == .micSilent)
+
+        let loudNoise = [Float](repeating: 0.1, count: 4_096) // -20 dBFS
+        #expect(SignalQualityGate.evaluateNoiseFloor(samples: loudNoise).issue == .tooNoisy)
+
+        let quietRoom = [Float](repeating: 0.001, count: 4_096) // -60 dBFS
+        let quietReport = SignalQualityGate.evaluateNoiseFloor(samples: quietRoom)
+        #expect(quietReport.passed && quietReport.issue == nil)
+
+        let tooLow = [Float](repeating: 0.01, count: 4_096) // -40 dBFS
+        #expect(SignalQualityGate.evaluatePlaybackLevel(samples: tooLow).issue == .volumeTooLow)
+
+        let idealLevel = [Float](repeating: 0.2, count: 4_096) // -14 dBFS
+        #expect(SignalQualityGate.evaluatePlaybackLevel(samples: idealLevel).passed)
+
+        let clipped = [Float](repeating: 0.99, count: 4_096)
+        let clipReport = SignalQualityGate.evaluatePlaybackLevel(samples: clipped)
+        #expect(!clipReport.passed && clipReport.clipped && clipReport.issue == .volumeTooLoud)
+
+        // gamma^2(15 dB) = 31.62 / 32.62 = 0.969 >= 0.85; gamma^2(3 dB) = 0.666 < 0.85
+        #expect(SignalQualityGate.equivalentCoherence(snrDB: 15.0) > 0.96)
+        #expect(SignalQualityGate.equivalentCoherence(snrDB: 3.0) < 0.70)
+    }
+
+    @Test("PEQSolver generates cut-only 20-300 Hz filters, preserves 400 Hz+, and maps 3 tiers")
+    func peqSolverConstraintsAndThreeTiers() {
+        let grid = Deconvolver.canonicalFrequencyGrid()
+        let mags = grid.map { f -> Double in
+            var db = 0.0
+            // Strong standing waves at 58 Hz (+10 dB), 118 Hz (+8 dB), 215 Hz (+5.5 dB)
+            db += 10.0 * exp(-pow(log2(f / 58.0) / 0.12, 2.0))
+            db += 8.0 * exp(-pow(log2(f / 118.0) / 0.14, 2.0))
+            db += 5.5 * exp(-pow(log2(f / 215.0) / 0.15, 2.0))
+            // Deep cancellation null at 90 Hz (-10 dB) — MUST NOT be boosted
+            db -= 10.0 * exp(-pow(log2(f / 90.0) / 0.10, 2.0))
+            return db
+        }
+        let roomCurve = FrequencyResponseCurve(frequenciesHz: grid, magnitudesDB: mags)
+        let solved = PEQSolver.solveAllPresets(response: roomCurve, sampleRate: 48_000.0)
+
+        for tier in CalibrationIntensity.allCases {
+            let preset = solved.presets[tier]!
+            #expect(!preset.sections.isEmpty)
+            #expect(preset.sections.count <= tier.maxStages)
+
+            for s in preset.sections {
+                #expect(s.frequencyHz >= 25.0 && s.frequencyHz <= 300.0)
+                #expect(s.gainDB <= 0.0 && s.gainDB >= tier.maxCutDB - 1e-6)
+                #expect(s.q >= 0.8 && s.q <= tier.maxQ + 1e-6)
+            }
+
+            // 400 Hz+ timbre preservation <= 0.5 dB
+            for fHigh in [400.0, 600.0, 1_000.0, 2_000.0, 8_000.0] {
+                let shift = abs(PEQSolver.combinedMagnitudeDB(of: preset.sections, at: fHigh))
+                #expect(shift <= 0.51)
+            }
+
+            // Makeup gain bounded in [0, 3] dB and disabled during closed-loop verification
+            #expect(preset.makeupGainDB >= 0.0 && preset.makeupGainDB <= 3.0)
+            #expect(LoudnessMatcher.effectiveMakeupGainLinear(preset: preset, isClosedLoopVerification: true, loudnessAlignEnabled: true) == 1.0)
+            #expect(LoudnessMatcher.effectiveMakeupGainLinear(preset: preset, isClosedLoopVerification: false, loudnessAlignEnabled: true) >= 1.0)
+        }
+
+        // Strong preset cuts at least as deeply as gentle at 58 Hz
+        let gentleCut58 = PEQSolver.combinedMagnitudeDB(of: solved.presets[.gentle]!.sections, at: 58.0)
+        let strongCut58 = PEQSolver.combinedMagnitudeDB(of: solved.presets[.strong]!.sections, at: 58.0)
+        #expect(strongCut58 <= gentleCut58)
+    }
+
+    @Test("ReferenceTrackSynthesizer generates click-free stereo bass audition loop")
+    func referenceTrackSynthesizerFormatAndLevels() {
+        let track = ReferenceTrackSynthesizer.synthesizeAuditionLoop(
+            sampleRate: 48_000.0,
+            durationSeconds: 4.8,
+            channels: 2
+        )
+        #expect(track.count == Int(4.8 * 48_000.0) * 2)
+        let rmsDB = SignalQualityGate.rmsDBFS(track)
+        let peakDB = SignalQualityGate.peakDBFS(track)
+        #expect(rmsDB > -16.0 && rmsDB < -9.0)
+        #expect(peakDB <= -1.4)
+        // Loop boundaries are faded to near-zero for seamless looping
+        #expect(abs(track[0]) < 1e-4)
+        #expect(abs(track[track.count - 1]) < 1e-4)
+    }
+
+    // MARK: - Helper
+
+    private func applyPeakingBiquad(
+        signal: [Float],
+        frequencyHz: Double,
+        gainDB: Double,
+        q: Double,
+        sampleRate: Double
+    ) -> [Float] {
+        let a = pow(10.0, gainDB / 40.0)
+        let w0 = 2.0 * .pi * frequencyHz / sampleRate
+        let alpha = sin(w0) / (2.0 * q)
+        let a0 = 1.0 + alpha / a
+        let b0 = (1.0 + alpha * a) / a0
+        let b1 = (-2.0 * cos(w0)) / a0
+        let b2 = (1.0 - alpha * a) / a0
+        let a1 = (-2.0 * cos(w0)) / a0
+        let a2 = (1.0 - alpha / a) / a0
+
+        var z1 = 0.0, z2 = 0.0
+        var out = [Float](repeating: 0.0, count: signal.count)
+        for i in 0..<signal.count {
+            let x = Double(signal[i])
+            let y = b0 * x + z1
+            z1 = b1 * x - a1 * y + z2
+            z2 = b2 * x - a2 * y
+            out[i] = Float(y)
+        }
+        return out
+    }
+}

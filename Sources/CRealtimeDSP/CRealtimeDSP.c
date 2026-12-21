@@ -52,12 +52,25 @@ static inline float bits_to_float(uint32_t b) { float v = 0.0f; memcpy(&v, &b, 4
 static inline uint64_t double_to_bits(double v) { uint64_t b = 0; memcpy(&b, &v, 8); return b; }
 static inline double bits_to_double(uint64_t b) { double v = 48000.0; memcpy(&v, &b, 8); return v; }
 
+static inline double flush_denormal(double v) { return fabs(v) < 1e-30 ? 0.0 : v; }
+static inline double sanitize_input(double x) { return isfinite(x) ? x : 0.0; }
+
 static inline double soft_limit(double x) {
+    if (!isfinite(x)) return 0.0;
     const double th = 0.9660508789898134; // -0.3 dBFS
     double ax = fabs(x);
     if (ax <= th) return x;
     double limited = th + (1.0 - th) * tanh((ax - th) / (1.0 - th));
     return x >= 0.0 ? limited : -limited;
+}
+
+static inline bool is_valid_biquad(const A3BiquadCoeffs *c) {
+    if (!isfinite(c->b0) || !isfinite(c->b1) || !isfinite(c->b2) ||
+        !isfinite(c->a1) || !isfinite(c->a2)) {
+        return false;
+    }
+    // Jury stability criterion for 2nd-order IIR: |a2| < 1 and |a1| < 1 + a2
+    return (fabs(c->a2) < 0.9999999) && (fabs(c->a1) < (1.0 + c->a2 - 1e-9));
 }
 
 static inline double run_bank_sample(const A3FilterBank *bank, double st[A3_DSP_MAX_STAGES][2], double x) {
@@ -66,17 +79,17 @@ static inline double run_bank_sample(const A3FilterBank *bank, double st[A3_DSP_
     for (uint32_t s = 0; s < n; ++s) {
         const A3BiquadCoeffs *c = &bank->stages[s];
         double out = c->b0 * y + st[s][0];
-        st[s][0] = c->b1 * y - c->a1 * out + st[s][1];
-        st[s][1] = c->b2 * y - c->a2 * out;
+        st[s][0] = flush_denormal(c->b1 * y - c->a1 * out + st[s][1]);
+        st[s][1] = flush_denormal(c->b2 * y - c->a2 * out);
         y = out;
     }
-    return y;
+    return isfinite(y) ? y : 0.0;
 }
 
 A3DSPContext *a3_dsp_create(double sampleRate) {
     A3DSPContext *ctx = (A3DSPContext *)calloc(1, sizeof(A3DSPContext));
     if (!ctx) return NULL;
-    double sr = sampleRate > 0.0 ? sampleRate : 48000.0;
+    double sr = (sampleRate > 0.0 && isfinite(sampleRate)) ? sampleRate : 48000.0;
     for (uint32_t i = 0; i < A3_DSP_BANK_SLOTS; ++i) {
         ctx->banks[i].makeupGainLinear = 1.0;
     }
@@ -93,29 +106,51 @@ A3DSPContext *a3_dsp_create(double sampleRate) {
 void a3_dsp_destroy(A3DSPContext *ctx) { free(ctx); }
 
 void a3_dsp_set_sample_rate(A3DSPContext *ctx, double sampleRate) {
-    if (sampleRate > 0.0) {
+    if (ctx && sampleRate > 0.0 && isfinite(sampleRate)) {
         atomic_store_explicit(&ctx->sampleRateBits, double_to_bits(sampleRate), memory_order_release);
     }
 }
 
 void a3_dsp_reset_states(A3DSPContext *ctx) {
+    if (!ctx) return;
     memset(ctx->stateCurrent, 0, sizeof(ctx->stateCurrent));
     memset(ctx->statePrevious, 0, sizeof(ctx->statePrevious));
 }
 
 bool a3_dsp_publish_bank(A3DSPContext *ctx, const A3FilterBank *bank) {
+    if (!ctx || !bank) return false;
     uint32_t consumed = atomic_load_explicit(&ctx->consumedBankIndex, memory_order_acquire);
     uint32_t fading = atomic_load_explicit(&ctx->fadingOutBankIndex, memory_order_acquire);
+    uint32_t published = atomic_load_explicit(&ctx->publishedBankIndex, memory_order_acquire);
+
     uint32_t chosen = A3_DSP_INVALID_SLOT;
     for (uint32_t slot = 0; slot < A3_DSP_BANK_SLOTS; ++slot) {
-        if (slot != consumed && slot != fading) { chosen = slot; break; }
+        if (slot != consumed && slot != fading && slot != published) {
+            chosen = slot;
+            break;
+        }
     }
-    if (chosen == A3_DSP_INVALID_SLOT) return false;
+    if (chosen == A3_DSP_INVALID_SLOT) {
+        return false;
+    }
+
     A3FilterBank sanitized = *bank;
-    if (sanitized.stageCount > A3_DSP_MAX_STAGES) sanitized.stageCount = A3_DSP_MAX_STAGES;
+    if (sanitized.stageCount > A3_DSP_MAX_STAGES) {
+        sanitized.stageCount = A3_DSP_MAX_STAGES;
+    }
+    for (uint32_t s = 0; s < sanitized.stageCount; ++s) {
+        if (!is_valid_biquad(&sanitized.stages[s])) {
+            sanitized.stages[s].b0 = 1.0;
+            sanitized.stages[s].b1 = 0.0;
+            sanitized.stages[s].b2 = 0.0;
+            sanitized.stages[s].a1 = 0.0;
+            sanitized.stages[s].a2 = 0.0;
+        }
+    }
     if (!(sanitized.makeupGainLinear > 0.0) || !isfinite(sanitized.makeupGainLinear)) {
         sanitized.makeupGainLinear = 1.0;
     }
+
     ctx->banks[chosen] = sanitized;
     atomic_store_explicit(&ctx->publishedBankIndex, chosen, memory_order_release);
     atomic_fetch_add_explicit(&ctx->publishedGeneration, 1U, memory_order_release);
@@ -123,16 +158,15 @@ bool a3_dsp_publish_bank(A3DSPContext *ctx, const A3FilterBank *bank) {
 }
 
 void a3_dsp_set_ab_mode(A3DSPContext *ctx, uint32_t mode) {
-    atomic_store_explicit(&ctx->targetABMode, mode ? 1U : 0U, memory_order_release);
+    if (ctx) atomic_store_explicit(&ctx->targetABMode, mode ? 1U : 0U, memory_order_release);
 }
 
 void a3_dsp_set_loudness_align(A3DSPContext *ctx, uint32_t enabled) {
-    atomic_store_explicit(&ctx->loudnessAlignOn, enabled ? 1U : 0U, memory_order_release);
+    if (ctx) atomic_store_explicit(&ctx->loudnessAlignOn, enabled ? 1U : 0U, memory_order_release);
 }
 
-void a3_dsp_start_injection(
-    A3DSPContext *ctx, const float *buffer, uint64_t frameCount, uint32_t channels, uint32_t loop
-) {
+void a3_dsp_start_injection(A3DSPContext *ctx, const float *buffer, uint64_t frameCount, uint32_t channels, uint32_t loop) {
+    if (!ctx || !buffer) return;
     atomic_store_explicit(&ctx->injectActive, 0U, memory_order_release);
     atomic_store_explicit(&ctx->injectBuffer, buffer, memory_order_release);
     atomic_store_explicit(&ctx->injectLength, frameCount, memory_order_release);
@@ -140,14 +174,15 @@ void a3_dsp_start_injection(
     atomic_store_explicit(&ctx->injectChannels, channels == 2U ? 2U : 1U, memory_order_release);
     atomic_store_explicit(&ctx->injectLoop, loop ? 1U : 0U, memory_order_release);
     atomic_store_explicit(&ctx->injectCompleted, 0U, memory_order_release);
-    atomic_store_explicit(&ctx->injectActive, frameCount > 0 ? 1U : 0U, memory_order_release);
+    atomic_store_explicit(&ctx->injectActive, frameCount > 0ULL ? 1U : 0U, memory_order_release);
 }
 
 void a3_dsp_stop_injection(A3DSPContext *ctx) {
-    atomic_store_explicit(&ctx->injectActive, 0U, memory_order_release);
+    if (ctx) atomic_store_explicit(&ctx->injectActive, 0U, memory_order_release);
 }
 
 void a3_dsp_reset_telemetry(A3DSPContext *ctx) {
+    if (!ctx) return;
     atomic_store_explicit(&ctx->totalBuffers, 0ULL, memory_order_relaxed);
     atomic_store_explicit(&ctx->nonZeroBuffers, 0ULL, memory_order_relaxed);
     atomic_store_explicit(&ctx->consecutiveZeroBuffers, 0ULL, memory_order_relaxed);
@@ -158,6 +193,8 @@ void a3_dsp_reset_telemetry(A3DSPContext *ctx) {
 
 A3DSPTelemetry a3_dsp_read_telemetry(const A3DSPContext *ctx) {
     A3DSPTelemetry t;
+    memset(&t, 0, sizeof(t));
+    if (!ctx) return t;
     t.totalBuffers = atomic_load_explicit(&ctx->totalBuffers, memory_order_relaxed);
     t.nonZeroBuffers = atomic_load_explicit(&ctx->nonZeroBuffers, memory_order_relaxed);
     t.consecutiveZeroBuffers = atomic_load_explicit(&ctx->consecutiveZeroBuffers, memory_order_relaxed);
@@ -177,7 +214,7 @@ A3DSPTelemetry a3_dsp_read_telemetry(const A3DSPContext *ctx) {
 
 static inline void sync_audio_params(A3DSPContext *ctx) {
     double sr = bits_to_double(atomic_load_explicit(&ctx->sampleRateBits, memory_order_acquire));
-    if (sr > 0.0 && sr != ctx->activeSampleRate) {
+    if (sr > 0.0 && isfinite(sr) && sr != ctx->activeSampleRate) {
         ctx->activeSampleRate = sr;
         ctx->fadeStep = 1.0 / (A3_DSP_CROSSFADE_SECONDS * sr);
     }
@@ -198,14 +235,16 @@ static inline void sync_audio_params(A3DSPContext *ctx) {
     }
 }
 
-static inline void process_pair(
-    A3DSPContext *ctx, double xL, double xR, double *oL, double *oR, double targetAB, uint32_t loudOn
-) {
+static inline void process_pair(A3DSPContext *ctx, double xL, double xR, double *oL, double *oR, double targetAB, uint32_t loudOn) {
+    xL = sanitize_input(xL);
+    xR = sanitize_input(xR);
+
     if (ctx->abFadePos < targetAB) {
         ctx->abFadePos = fmin(1.0, ctx->abFadePos + ctx->fadeStep);
     } else if (ctx->abFadePos > targetAB) {
         ctx->abFadePos = fmax(0.0, ctx->abFadePos - ctx->fadeStep);
     }
+
     const A3FilterBank *cur = &ctx->banks[ctx->localActiveSlot];
     double gCur = loudOn ? cur->makeupGainLinear : 1.0;
     double yL = soft_limit(run_bank_sample(cur, ctx->stateCurrent[0], xL) * gCur);
@@ -226,6 +265,7 @@ static inline void process_pair(
             atomic_store_explicit(&ctx->fadingOutBankIndex, A3_DSP_INVALID_SLOT, memory_order_release);
         }
     }
+
     double wa = 0.5 * (1.0 - cos(M_PI * ctx->abFadePos));
     *oL = (1.0 - wa) * xL + wa * yL;
     *oR = (1.0 - wa) * xR + wa * yR;
@@ -255,10 +295,20 @@ static inline A3InjectState begin_inject(A3DSPContext *ctx) {
 }
 
 static inline void next_injected(A3InjectState *s, double *xL, double *xR) {
-    if (!s->buf || s->len == 0) { *xL = 0.0; *xR = 0.0; return; }
+    if (!s->buf || s->len == 0ULL) {
+        *xL = 0.0;
+        *xR = 0.0;
+        return;
+    }
     if (s->cursor >= s->len) {
-        if (s->loop) { s->cursor = 0; }
-        else { *xL = 0.0; *xR = 0.0; s->finished = true; return; }
+        if (s->loop) {
+            s->cursor = 0ULL;
+        } else {
+            *xL = 0.0;
+            *xR = 0.0;
+            s->finished = true;
+            return;
+        }
     }
     uint64_t idx = s->cursor++;
     if (s->channels == 2U) {
@@ -269,7 +319,9 @@ static inline void next_injected(A3InjectState *s, double *xL, double *xR) {
         *xL = v;
         *xR = v;
     }
-    if (s->cursor >= s->len && !s->loop) s->finished = true;
+    if (s->cursor >= s->len && !s->loop) {
+        s->finished = true;
+    }
 }
 
 static inline void finish_buffer_telemetry(A3DSPContext *ctx, const A3InjectState *inj, float inPk, float outPk) {
@@ -291,18 +343,22 @@ static inline void finish_buffer_telemetry(A3DSPContext *ctx, const A3InjectStat
     atomic_store_explicit(&ctx->outputPeakBits, float_to_bits(outPk), memory_order_relaxed);
 }
 
-void a3_dsp_process_planar(
-    A3DSPContext *ctx, const float *inL, const float *inR, float *outL, float *outR, uint32_t frameCount
-) {
+void a3_dsp_process_planar(A3DSPContext *ctx, const float *inL, const float *inR, float *outL, float *outR, uint32_t frameCount) {
+    if (!ctx || !outL || !outR || frameCount == 0U) return;
     sync_audio_params(ctx);
     double targetAB = atomic_load_explicit(&ctx->targetABMode, memory_order_acquire) ? 1.0 : 0.0;
     uint32_t loudOn = atomic_load_explicit(&ctx->loudnessAlignOn, memory_order_acquire);
     A3InjectState inj = begin_inject(ctx);
     float inPk = 0.0f, outPk = 0.0f;
+
     for (uint32_t i = 0; i < frameCount; ++i) {
         double xL = 0.0, xR = 0.0, oL = 0.0, oR = 0.0;
-        if (inj.active) { next_injected(&inj, &xL, &xR); }
-        else { xL = inL ? (double)inL[i] : 0.0; xR = inR ? (double)inR[i] : xL; }
+        if (inj.active) {
+            next_injected(&inj, &xL, &xR);
+        } else {
+            xL = inL ? (double)inL[i] : 0.0;
+            xR = inR ? (double)inR[i] : xL;
+        }
         inPk = fmaxf(inPk, (float)fmax(fabs(xL), fabs(xR)));
         process_pair(ctx, xL, xR, &oL, &oR, targetAB, loudOn);
         outL[i] = (float)oL;
@@ -312,26 +368,28 @@ void a3_dsp_process_planar(
     finish_buffer_telemetry(ctx, &inj, inPk, outPk);
 }
 
-void a3_dsp_process_interleaved(
-    A3DSPContext *ctx, const float *inBuf, float *outBuf, uint32_t frameCount, uint32_t inCh, uint32_t outCh
-) {
-    if (outCh == 0 || !outBuf) return;
+void a3_dsp_process_interleaved(A3DSPContext *ctx, const float *inBuf, float *outBuf, uint32_t frameCount, uint32_t inCh, uint32_t outCh) {
+    if (!ctx || outCh == 0U || !outBuf || frameCount == 0U) return;
     sync_audio_params(ctx);
     double targetAB = atomic_load_explicit(&ctx->targetABMode, memory_order_acquire) ? 1.0 : 0.0;
     uint32_t loudOn = atomic_load_explicit(&ctx->loudnessAlignOn, memory_order_acquire);
     A3InjectState inj = begin_inject(ctx);
     float inPk = 0.0f, outPk = 0.0f;
+
     for (uint32_t i = 0; i < frameCount; ++i) {
         double xL = 0.0, xR = 0.0, oL = 0.0, oR = 0.0;
-        if (inj.active) { next_injected(&inj, &xL, &xR); }
-        else if (inBuf && inCh >= 1U) {
+        if (inj.active) {
+            next_injected(&inj, &xL, &xR);
+        } else if (inBuf && inCh >= 1U) {
             xL = (double)inBuf[i * inCh];
             xR = inCh >= 2U ? (double)inBuf[i * inCh + 1U] : xL;
         }
         inPk = fmaxf(inPk, (float)fmax(fabs(xL), fabs(xR)));
         process_pair(ctx, xL, xR, &oL, &oR, targetAB, loudOn);
         outBuf[i * outCh] = (float)oL;
-        if (outCh >= 2U) outBuf[i * outCh + 1U] = (float)oR;
+        if (outCh >= 2U) {
+            outBuf[i * outCh + 1U] = (float)oR;
+        }
         for (uint32_t ch = 2U; ch < outCh; ++ch) {
             outBuf[i * outCh + ch] = (!inj.active && inBuf && ch < inCh) ? inBuf[i * inCh + ch] : 0.0f;
         }
@@ -341,18 +399,30 @@ void a3_dsp_process_interleaved(
 }
 
 OSStatus a3_dsp_io_proc(
-    AudioObjectID inDevice, const AudioTimeStamp *inNow, const AudioBufferList *inInputData,
-    const AudioTimeStamp *inInputTime, AudioBufferList *outOutputData,
-    const AudioTimeStamp *inOutputTime, void *inClientData
+    AudioObjectID inDevice,
+    const AudioTimeStamp *inNow,
+    const AudioBufferList *inInputData,
+    const AudioTimeStamp *inInputTime,
+    AudioBufferList *outOutputData,
+    const AudioTimeStamp *inOutputTime,
+    void *inClientData
 ) {
     (void)inDevice; (void)inNow; (void)inInputTime; (void)inOutputTime;
     A3DSPContext *ctx = (A3DSPContext *)inClientData;
-    if (!ctx || !outOutputData || outOutputData->mNumberBuffers == 0) return noErr;
+    if (!ctx || !outOutputData || outOutputData->mNumberBuffers == 0U) return noErr;
 
     if (outOutputData->mNumberBuffers == 1U) {
         AudioBuffer *ob = &outOutputData->mBuffers[0];
-        if (!ob->mData || ob->mNumberChannels == 0) return noErr;
-        uint32_t frames = ob->mDataByteSize / (uint32_t)(sizeof(float) * ob->mNumberChannels);
+        if (!ob->mData || ob->mNumberChannels == 0U) {
+            atomic_fetch_add_explicit(&ctx->formatErrorCount, 1U, memory_order_relaxed);
+            return noErr;
+        }
+        uint32_t stride = (uint32_t)(sizeof(float) * ob->mNumberChannels);
+        if ((ob->mDataByteSize % stride) != 0U) {
+            atomic_fetch_add_explicit(&ctx->formatErrorCount, 1U, memory_order_relaxed);
+            return noErr;
+        }
+        uint32_t frames = ob->mDataByteSize / stride;
         const float *inPtr = (inInputData && inInputData->mNumberBuffers >= 1U)
             ? (const float *)inInputData->mBuffers[0].mData : NULL;
         uint32_t inCh = (inInputData && inInputData->mNumberBuffers >= 1U)
@@ -363,22 +433,29 @@ OSStatus a3_dsp_io_proc(
 
     AudioBuffer *outL = &outOutputData->mBuffers[0];
     AudioBuffer *outR = &outOutputData->mBuffers[1];
-    if (!outL->mData || !outR->mData) return noErr;
-    uint32_t frames = outL->mDataByteSize / (uint32_t)sizeof(float);
+    if (!outL->mData || !outR->mData || (outL->mDataByteSize % (uint32_t)sizeof(float)) != 0U) {
+        atomic_fetch_add_explicit(&ctx->formatErrorCount, 1U, memory_order_relaxed);
+        return noErr;
+    }
+    uint32_t minBytes = outL->mDataByteSize < outR->mDataByteSize ? outL->mDataByteSize : outR->mDataByteSize;
+    uint32_t frames = minBytes / (uint32_t)sizeof(float);
     const float *inL = (inInputData && inInputData->mNumberBuffers >= 1U)
         ? (const float *)inInputData->mBuffers[0].mData : NULL;
     const float *inR = (inInputData && inInputData->mNumberBuffers >= 2U)
         ? (const float *)inInputData->mBuffers[1].mData : inL;
+    uint32_t injActiveBefore = atomic_load_explicit(&ctx->injectActive, memory_order_relaxed);
     a3_dsp_process_planar(ctx, inL, inR, (float *)outL->mData, (float *)outR->mData, frames);
 
-    uint32_t injActive = atomic_load_explicit(&ctx->injectActive, memory_order_relaxed);
     for (uint32_t b = 2U; b < outOutputData->mNumberBuffers; ++b) {
         AudioBuffer *ob = &outOutputData->mBuffers[b];
         if (!ob->mData) continue;
-        if (!injActive && inInputData && b < inInputData->mNumberBuffers && inInputData->mBuffers[b].mData) {
+        if (!injActiveBefore && inInputData && b < inInputData->mNumberBuffers && inInputData->mBuffers[b].mData) {
             uint32_t n = ob->mDataByteSize < inInputData->mBuffers[b].mDataByteSize
                 ? ob->mDataByteSize : inInputData->mBuffers[b].mDataByteSize;
             memcpy(ob->mData, inInputData->mBuffers[b].mData, n);
+            if (ob->mDataByteSize > n) {
+                memset((uint8_t *)ob->mData + n, 0, ob->mDataByteSize - n);
+            }
         } else {
             memset(ob->mData, 0, ob->mDataByteSize);
         }
