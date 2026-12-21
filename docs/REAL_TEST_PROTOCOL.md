@@ -93,3 +93,8 @@
 * 人类可读 Markdown：`dist/real-verification-report.md`
 
 若退出码为 `2`（`BLOCKED_TCC`），请在 macOS **系统设置 → 隐私与安全性** 中为运行终端及 `A3AcousticCalibrator.app` 开启 **麦克风** 与 **录屏与系统录音（仅系统音频录音）** 权限，然后重新运行 `./scripts/run_real_verification.sh`。
+
+### Layer 3d：真实窗口全链路交互与三点实测闭环（`--run-live-gui-e2e`）
+- **不启用 `--snapshot`**，正常打开 `A3AcousticCalibrator.app` 真实 `NSWindow`。
+- 通过 macOS 原生 `AXUIElementPerformAction(kAXPressAction)` 真实点击窗口内每个 SwiftUI 按钮：引导页授权（`去授权`）→ 进入向导（`开始一键校准`）→ 选麦（`Mac 麦克风`）→ 环境体检（`开始安静度与音量体检`，真播粉红噪声 + 真录回）→ 真实三点扫频测音（第 1/2/3 处）→ 真实 PEQ 求解与闭环复测 → A/B 工作台点击`试听参考曲`并实时切换`原声`/`已校准`。
+- 每一步均保存实时窗口渲染截图至 `dist/gui-e2e/*.png`，并输出结构化报告 `dist/gui-e2e/live-gui-e2e-report.json`。

@@ -294,6 +294,9 @@ final class A3AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         } else {
             showMainWindow()
+            if let guiOutDir = LiveGUIEndToEndRunner.parseOutputDir(), let window = mainWindow {
+                LiveGUIEndToEndRunner.run(window: window, viewModel: viewModel, outputDir: guiOutDir)
+            }
         }
     }
 

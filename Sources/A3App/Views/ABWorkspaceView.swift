@@ -273,6 +273,7 @@ public struct ABWorkspaceView: View {
                             .background(Circle().fill(DesignTokens.accentCalibrated))
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("试听参考曲")
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text("试听低频鼓点与贝斯参考曲").font(DesignTokens.fontBodyMedium).foregroundStyle(DesignTokens.textPrimary)

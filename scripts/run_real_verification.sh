@@ -152,6 +152,15 @@ echo "    exit=$L3_LIVE_EXIT elapsed=${L3_LIVE_ELAPSED}s"
 # (d) Layer 3b: Packaged .app Multi-State GUI Process Liveness Check
 # ------------------------------------------------------------------------
 echo ""
+echo ">>> [Layer 3d] Running packaged .app --run-live-gui-e2e (real window + real AX button clicks + 3-point live calibration + A/B audio)..."
+L3D_START=$(python3 -c "import time; print(time.time())")
+rm -rf "$REPO_ROOT/dist/gui-e2e"
+L3D_EXIT=0
+"$APP_BIN" --run-live-gui-e2e "$REPO_ROOT/dist/gui-e2e" > "$TMP_DIR/layer3d_gui_e2e.json" 2> "$TMP_DIR/layer3d_gui_e2e.err" || L3D_EXIT=$?
+L3D_ELAPSED=$(python3 -c "import time; print(f'{time.time() - $L3D_START:.3f}')")
+echo "    exit=$L3D_EXIT elapsed=${L3D_ELAPSED}s screenshots=$REPO_ROOT/dist/gui-e2e/"
+echo ""
+
 echo ">>> [Layer 3b] Running packaged .app GUI multi-state liveness checks..."
 GUI_RESULTS_TSV="$TMP_DIR/layer3_gui_liveness.tsv"
 : > "$GUI_RESULTS_TSV"
