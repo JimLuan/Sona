@@ -308,6 +308,84 @@ struct ClosedLoopRefinerTests {
         }
     }
 
+    @Test("Real wall-adjacent A3 broadband 75-160 Hz mound (+16..+24 dB) converges cleanly with zero 400 Hz+ drift")
+    func wallAdjacentA3BroadbandMoundRegression() async throws {
+        let grid = Deconvolver.canonicalFrequencyGrid()
+
+        // Models a real wall-adjacent A3 speaker response:
+        // - Natural sub-bass roll-off below ~55 Hz
+        // - Broadband wall-boundary mound across 75-160 Hz peaking around +21 dB (span +16..+24 dB)
+        // - Secondary room mode ridge around 135 Hz
+        // - Flat anechoic/nearfield response above 400 Hz (0 dB reference)
+        let wallMags = grid.map { f -> Double in
+            // Natural A3 port/woofer roll-off below ~58 Hz + broadband +11 dB wall-boundary shelf below 180 Hz
+            let subRolloff = f < 58.0 ? -24.0 * pow(log2(58.0 / max(f, 20.0)), 1.7) : 0.0
+            let boundaryShelf = 11.0 / (1.0 + pow(f / 175.0, 4.0))
+            let mainWallMound = 9.5 * exp(-pow(log2(f / 105.0) / 0.30, 2.0))
+            let upperWallMode = 7.5 * exp(-pow(log2(f / 145.0) / 0.16, 2.0))
+            let lowerWallShoulder = 5.5 * exp(-pow(log2(f / 80.0) / 0.18, 2.0))
+            let highBandFlat = f >= 400.0 ? 0.15 * sin(2.0 * Double.pi * log2(f / 400.0)) : 0.0
+            return subRolloff + boundaryShelf + mainWallMound + upperWallMode + lowerWallShoulder + highBandFlat
+        }
+
+        let curveA = FrequencyResponseCurve(frequenciesHz: grid, magnitudesDB: wallMags)
+
+        // Sanity-check input reflects real wall-adjacent A3 profile (+16..+24 dB in 75-160 Hz, flat >= 400 Hz)
+        let peak75To160 = zip(grid, wallMags)
+            .filter { $0.0 >= 75.0 && $0.0 <= 160.0 }
+            .map(\.1)
+            .max() ?? 0.0
+        #expect(peak75To160 >= 16.0 && peak75To160 <= 25.0)
+
+        let solved = PEQSolver.solve(response: curveA, intensity: .standard)
+        #expect(!solved.preset.sections.isEmpty)
+        #expect(solved.preset.sections.contains(where: { $0.type == .lowShelf }))
+        for section in solved.preset.sections {
+            #expect(section.gainDB <= 0.0)
+        }
+
+        // End-to-end closed-loop B-state refinement with realistic 88% physical coupling efficiency
+        let outcome = try await ClosedLoopRefiner.verifyAndRefine(
+            H_A_center: curveA,
+            H_A_avg: curveA,
+            targetCurve: solved.targetCurve,
+            initialPreset: solved.preset,
+            intensity: .standard
+        ) { candidatePreset in
+            let bMags = zip(grid, wallMags).map { f, magA in
+                let filterDB = PEQSolver.combinedMagnitudeDB(of: candidatePreset.sections, at: f)
+                return magA + 0.88 * filterDB
+            }
+            return FrequencyResponseCurve(frequenciesHz: grid, magnitudesDB: bMags)
+        }
+
+        // Must converge cleanly in 1-2 rounds and pass verification gate
+        #expect(outcome.report.verified)
+        #expect(!outcome.report.flatRoomBypass)
+        #expect(outcome.report.convergedRounds >= 1 && outcome.report.convergedRounds <= 2)
+
+        // Must deeply attenuate the 75-180 Hz wall mound
+        #expect(outcome.report.effectivePeakReductionDB <= -8.0)
+        #expect(outcome.report.peakExcessAfterDB < outcome.report.peakExcessBeforeDB - 8.0)
+        #expect(outcome.report.stdDevAfterDB < outcome.report.stdDevBeforeDB)
+
+        let maxCut75To180 = grid
+            .filter { $0 >= 75.0 && $0 <= 180.0 }
+            .map { PEQSolver.combinedMagnitudeDB(of: outcome.finalPreset.sections, at: $0) }
+            .min() ?? 0.0
+        #expect(maxCut75To180 <= -10.0)
+
+        // Strictly zero drift above 400 Hz (<= 0.5 dB everywhere >= 400 Hz)
+        #expect(outcome.report.midHighDeltaDB <= 0.5)
+        for fHigh in grid where fHigh >= 400.0 {
+            let filterDelta = abs(PEQSolver.combinedMagnitudeDB(of: outcome.finalPreset.sections, at: fHigh))
+            #expect(filterDelta <= 0.5)
+        }
+        for section in outcome.finalPreset.sections {
+            #expect(section.gainDB <= 0.0)
+        }
+    }
+
     // MARK: - Synthetic Room Simulator
 
     private func simulateRoomResponse(

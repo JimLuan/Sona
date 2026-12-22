@@ -22,6 +22,7 @@ public enum AudioEngineError: Error, LocalizedError, Sendable, Equatable {
     case aggregateDeviceCreationFailed(OSStatus)
     case ioProcCreationFailed(OSStatus)
     case deviceStartFailed(OSStatus)
+    case ioProcNotDeliveringCallbacks
     case dspContextUnavailable
 
     public var errorDescription: String? {
@@ -44,6 +45,8 @@ public enum AudioEngineError: Error, LocalizedError, Sendable, Equatable {
             return "注册实时音频处理回调失败（错误码: \(status)）"
         case .deviceStartFailed(let status):
             return "启动实时音频输出链路失败（错误码: \(status)）"
+        case .ioProcNotDeliveringCallbacks:
+            return "实时音频输出回调未启动（CoreAudio IOProc 无回调），请检查输出设备连接与系统音频录制权限"
         case .dspContextUnavailable:
             return "实时 DSP 内核上下文初始化失败"
         }

@@ -69,7 +69,10 @@ public actor ProcessTapController: ProcessTapControlling {
             kAudioAggregateDeviceMainSubDeviceKey: targetOutputDeviceUID,
             kAudioAggregateDeviceIsPrivateKey: true,
             kAudioAggregateDeviceIsStackedKey: false,
-            kAudioAggregateDeviceTapAutoStartKey: true,
+            // AudioHardware.h: TapAutoStart=true defers aggregate IOContext until an external tapped
+            // app plays audio, leaving a3_dsp_io_proc with 0 callbacks while the system is idle.
+            // False starts IOProc immediately on AudioDeviceStart while still tapping & muting external apps.
+            kAudioAggregateDeviceTapAutoStartKey: false,
             kAudioAggregateDeviceSubDeviceListKey: [
                 [
                     kAudioSubDeviceUIDKey: targetOutputDeviceUID,
@@ -83,6 +86,31 @@ public actor ProcessTapController: ProcessTapControlling {
                 ]
             ],
         ]
+    }
+
+    /// Verifies that CoreAudio actually starts delivering IOProc callbacks after AudioDeviceStart.
+    /// Prevents silent false-success starts when HAL suspends or stalls the aggregate IOContext.
+    public static func verifyIOProcLiveness(
+        baselineBuffers: UInt64,
+        timeoutNanoseconds: UInt64 = 600_000_000,
+        pollIntervalNanoseconds: UInt64 = 20_000_000,
+        readBufferCount: @Sendable () -> UInt64
+    ) async throws {
+        if readBufferCount() > baselineBuffers {
+            return
+        }
+        let step = max(UInt64(1_000_000), pollIntervalNanoseconds)
+        let deadline = DispatchTime.now().uptimeNanoseconds &+ timeoutNanoseconds
+        while DispatchTime.now().uptimeNanoseconds < deadline {
+            try await Task.sleep(nanoseconds: step)
+            if readBufferCount() > baselineBuffers {
+                return
+            }
+        }
+        if readBufferCount() > baselineBuffers {
+            return
+        }
+        throw AudioEngineError.ioProcNotDeliveringCallbacks
     }
 
     public func start(targetOutputDeviceUID: String) async throws {
@@ -174,10 +202,16 @@ public actor ProcessTapController: ProcessTapControlling {
                 throw AudioEngineError.ioProcCreationFailed(ioStatus)
             }
 
+            let baselineBuffers = dspEngine.readTelemetry().totalBuffers
             let startStatus = AudioDeviceStart(aggregateID, createdIOProc)
             guard startStatus == noErr else {
                 throw AudioEngineError.deviceStartFailed(startStatus)
             }
+
+            try await Self.verifyIOProcLiveness(
+                baselineBuffers: baselineBuffers,
+                readBufferCount: { [dsp = dspEngine] in dsp.readTelemetry().totalBuffers }
+            )
 
             let dsp = dspEngine
             let rateBlock: AudioObjectPropertyListenerBlock = { _, _ in

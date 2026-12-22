@@ -38,12 +38,44 @@ struct CoreAudioEngineTests {
         #expect(dict[kAudioAggregateDeviceMainSubDeviceKey] as? String == "A3-USB-UID")
         #expect(dict[kAudioAggregateDeviceIsPrivateKey] as? Bool == true)
         #expect(dict[kAudioAggregateDeviceIsStackedKey] as? Bool == false)
-        #expect(dict[kAudioAggregateDeviceTapAutoStartKey] as? Bool == true)
+        #expect(dict[kAudioAggregateDeviceTapAutoStartKey] as? Bool == false)
 
         let subDevices = dict[kAudioAggregateDeviceSubDeviceListKey] as? [[String: Any]]
         let subTaps = dict[kAudioAggregateDeviceTapListKey] as? [[String: Any]]
         #expect(subDevices?.first?[kAudioSubDeviceUIDKey] as? String == "A3-USB-UID")
         #expect(subTaps?.first?[kAudioSubTapUIDKey] as? String == "TAP-UUID-1234")
+    }
+
+    @Test("ProcessTapController IOProc liveness guard passes when buffers advance and throws when stalled")
+    func ioProcLivenessGuardrail() async throws {
+        final class LockedCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: UInt64 = 0
+            func next() -> UInt64 {
+                lock.lock()
+                defer { lock.unlock() }
+                value += 1
+                return value
+            }
+        }
+        let counter = LockedCounter()
+        try await ProcessTapController.verifyIOProcLiveness(
+            baselineBuffers: 0,
+            timeoutNanoseconds: 200_000_000,
+            pollIntervalNanoseconds: 5_000_000,
+            readBufferCount: {
+                counter.next() >= 2 ? 3 : 0
+            }
+        )
+
+        await #expect(throws: AudioEngineError.ioProcNotDeliveringCallbacks) {
+            try await ProcessTapController.verifyIOProcLiveness(
+                baselineBuffers: 5,
+                timeoutNanoseconds: 40_000_000,
+                pollIntervalNanoseconds: 5_000_000,
+                readBufferCount: { 5 }
+            )
+        }
     }
 
     @Test("Float32 stream format validator accepts Float32 PCM and rejects non-Float32 formats")

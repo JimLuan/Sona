@@ -531,4 +531,63 @@ struct CalibrationOrchestratorTests {
             #expect(abs(actual - expected) < 0.35)
         }
     }
+
+    @Test("CalibrationOrchestrator fails fast with outputEngineNotLive when IOProc has 0 buffers")
+    func stalledOutputEngineFailsFastDuringEnvironmentCheck() async {
+        final class StalledDSPController: RealtimeDSPControlling, @unchecked Sendable {
+            func updateSampleRate(_ sampleRate: Double) {}
+            func applyPreset(_ preset: FilterPreset, sampleRate: Double) -> Bool { true }
+            func setABMode(calibratedB: Bool) {}
+            func setLoudnessAlign(enabled: Bool) {}
+            func startInjection(samples: [Float], channels: Int, loop: Bool) {}
+            func stopInjection() {}
+            func readTelemetry() -> TapHealthSnapshot {
+                TapHealthSnapshot(
+                    isRunning: true,
+                    tccSilenceDetected: false,
+                    totalBuffers: 0,
+                    nonZeroBuffers: 0,
+                    consecutiveZeroBuffers: 0,
+                    inputPeak: 0,
+                    outputPeak: 0,
+                    publishedGeneration: 0,
+                    consumedGeneration: 0,
+                    sampleRate: 48_000.0
+                )
+            }
+            func resetStates() {}
+        }
+
+        final class QuietRoomMic: AudioCaptureProvider, @unchecked Sendable {
+            let sourceKind: MicSourceKind = .builtInMac
+            var displayName: String { "QuietRoomMic" }
+            var isConnected: Bool { true }
+            func prepare() async throws {}
+            func record(durationSeconds: Double, phase: LanMicPhase) async throws -> CapturedAudioBuffer {
+                // -60 dBFS quiet ambient room floor
+                let amp: Float = 0.001
+                let count = max(1, Int(durationSeconds * 48_000.0))
+                let samples = (0..<count).map { i in amp * sin(Float(i) * 0.05) }
+                return CapturedAudioBuffer(samples: samples, sampleRate: 48_000.0, sourceKind: .builtInMac, compensationApplied: true)
+            }
+            func currentInputLevelDBFS() async -> Double { -60.0 }
+            func stop() async {}
+            func cancelCurrentRecording() async {}
+        }
+
+        let orchestrator = CalibrationOrchestrator(dspController: StalledDSPController())
+        do {
+            _ = try await orchestrator.runEnvironmentCheck(mic: QuietRoomMic())
+            Issue.record("Expected CalibrationOrchestratorError.outputEngineNotLive when totalBuffers == 0")
+        } catch let error as CalibrationOrchestratorError {
+            if case .outputEngineNotLive(let isRunning, let totalBuffers) = error {
+                #expect(isRunning == true)
+                #expect(totalBuffers == 0)
+            } else {
+                Issue.record("Unexpected CalibrationOrchestratorError: \(error)")
+            }
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+    }
 }

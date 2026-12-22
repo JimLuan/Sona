@@ -8,6 +8,7 @@ public enum CalibrationOrchestratorError: Error, LocalizedError, Sendable {
     case measurementQualityGateFailed(position: MeasurementPosition, snrDB: Double, coherence: Double)
     case physicalVerificationFailed(ClosedLoopVerificationReport)
     case presetApplicationFailed
+    case outputEngineNotLive(isRunning: Bool, totalBuffers: UInt64)
 
     public var errorDescription: String? {
         switch self {
@@ -21,6 +22,8 @@ public enum CalibrationOrchestratorError: Error, LocalizedError, Sendable {
             return report.failureReason ?? "B 态实测未检测到有效声学变化，请检查输出音箱与麦克风位置"
         case .presetApplicationFailed:
             return "无法将校准滤波器加载到实时音频引擎"
+        case .outputEngineNotLive(let isRunning, let totalBuffers):
+            return "实时音频输出引擎未就绪（运行状态: \(isRunning ? "运行中" : "已停止")，已处理缓冲: \(totalBuffers)），测试音无法发出，请检查输出设备连接或系统音频录制权限"
         }
     }
 }
@@ -405,6 +408,17 @@ public actor CalibrationOrchestrator: CalibrationOrchestrating {
         return fallbackSampleRate
     }
 
+    private func verifyOutputEngineLive() throws {
+        let telemetry = dspController.readTelemetry()
+        let requiresLiveBuffers = (tapController != nil) || telemetry.isRunning
+        guard !requiresLiveBuffers || (telemetry.isRunning && telemetry.totalBuffers > 0) else {
+            throw CalibrationOrchestratorError.outputEngineNotLive(
+                isRunning: telemetry.isRunning,
+                totalBuffers: telemetry.totalBuffers
+            )
+        }
+    }
+
     public func runEnvironmentCheck(mic: any AudioCaptureProvider) async throws -> EnvironmentCheckResult {
         isCancelled = false
         try checkCancelled()
@@ -434,6 +448,7 @@ public actor CalibrationOrchestrator: CalibrationOrchestrating {
             targetDBFS: A3Constants.levelCheckTargetDBFS,
             sampleRate: playbackSR
         )
+        try verifyOutputEngineLive()
         dspController.startInjection(samples: pinkNoise, channels: 1, loop: false)
         defer { dspController.stopInjection() }
 
@@ -469,6 +484,7 @@ public actor CalibrationOrchestrator: CalibrationOrchestrating {
                 statusText: "正在采集\(position.displayName)\(suffix)…"
             )
 
+            try verifyOutputEngineLive()
             dspController.startInjection(samples: sweep, channels: 1, loop: false)
             let captured: CapturedAudioBuffer
             do {

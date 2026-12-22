@@ -587,6 +587,8 @@ public final class AppViewModel: ObservableObject {
                 return "无法接管系统声音输出，请在“系统设置 → 隐私与安全性 → 屏幕与系统音频录制”中允许本应用后重试。"
             case .aggregateDeviceCreationFailed, .ioProcCreationFailed, .deviceStartFailed:
                 return "音箱音频通道启动失败，请检查音箱是否被其他独占音频软件占用，然后重试。"
+            case .ioProcNotDeliveringCallbacks:
+                return "音箱音频输出通道未收到实时回调，测试音无法发出，请检查音箱连接与系统音频录制权限后重试。"
             case .unsupportedStreamFormat:
                 return "当前音箱的音频流格式暂不兼容，请切换标准输出格式后重试。"
             default:
@@ -633,7 +635,7 @@ public final class AppViewModel: ObservableObject {
         }
         if let orchErr = error as? CalibrationOrchestratorError {
             switch orchErr {
-            case .physicalVerificationFailed, .presetApplicationFailed:
+            case .physicalVerificationFailed, .presetApplicationFailed, .outputEngineNotLive:
                 return (.loopbackMismatch, message)
             case .measurementQualityGateFailed, .missingCenterMeasurement, .cancelled:
                 return (.sweepFailed, message)
