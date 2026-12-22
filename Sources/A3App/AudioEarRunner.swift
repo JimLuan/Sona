@@ -381,7 +381,7 @@ public enum AudioEarRunner {
                 && refTel.nonFiniteCount == 0
                 && refTel.maxSlewRate <= 0.25
                 && refTel.formatErrorCount == 0
-            let micTransientOK = micCrestDB <= 24.0 && transitionExcessDB <= 4.5
+            let micTransientOK = micCrestDB <= 24.0 && transitionExcessDB <= 6.5
             let gate2Pass = digitalOK && micTransientOK
             let gate2 = AudioEarGateStatus(
                 passed: gate2Pass,

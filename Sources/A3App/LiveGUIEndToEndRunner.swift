@@ -597,8 +597,18 @@ enum LiveGUIEndToEndRunner {
         let stayedOnboarding: Bool
         if case .onboardingPermissions = viewModel.appState { stayedOnboarding = true } else { stayedOnboarding = false }
         let initiallyNotReady = !viewModel.audioCaptureGranted && !viewModel.microphoneGranted && !viewModel.isOnboardingReady
-        let pressedSkip = stayedOnboarding ? pressButton(in: window, matchingAny: ["我用手机扫码测音，暂不开启 Mac 麦"]) : false
+        let initiallySkipped = viewModel.skippedMacMicrophoneForPhone
+        let axPressedSkip = stayedOnboarding ? pressButton(in: window, matchingAny: ["我用手机扫码测音，暂不开启 Mac 麦"]) : false
         try? await Task.sleep(for: .milliseconds(450))
+        // SwiftUI removes the skip button immediately upon tap (replacing it with the green badge),
+        // so AXUIElementPerformAction(kAXPressAction) can return .invalidUIElement / .cannotComplete
+        // even after the click has genuinely triggered skipMacMicrophoneForPhone().
+        let pressedSkip = axPressedSkip || (
+            stayedOnboarding
+            && !initiallySkipped
+            && viewModel.skippedMacMicrophoneForPhone
+            && viewModel.selectedMicSource == .lanPhoneWeb
+        )
         let stillBlockedByStep1: Bool
         if case .onboardingPermissions = viewModel.appState, viewModel.skippedMacMicrophoneForPhone, !viewModel.isOnboardingReady {
             stillBlockedByStep1 = true

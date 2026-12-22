@@ -265,12 +265,24 @@ def run_verification(app_bin: Path) -> dict[str, Any]:
         finally:
             tls_sock2.close()
 
-        time.sleep(0.25)
+        time.sleep(0.4)
         if proc.poll() is not None:
             raise RuntimeError(f"Server crashed after disconnect/timeout stress (exit={proc.returncode})")
 
         # 4c. Post-disconnect recovery: fresh /status + fresh PCM upload
-        rec_st_code, _, _ = https_request(host, port, "GET", f"/status?t={token}")
+        rec_st_code = 0
+        last_status_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                rec_st_code, _, _ = https_request(host, port, "GET", f"/status?t={token}")
+                last_status_exc = None
+                break
+            except (http.client.RemoteDisconnected, ConnectionResetError) as exc:
+                last_status_exc = exc
+                if attempt < 2:
+                    time.sleep(0.25)
+        if last_status_exc is not None:
+            raise last_status_exc
         rec_samples = 16_384  # 65,536 bytes
         rec_pcm = build_realistic_pcm_float32(rec_samples, sample_rate=48_000.0)
         rec_sha256 = hashlib.sha256(rec_pcm).hexdigest()
