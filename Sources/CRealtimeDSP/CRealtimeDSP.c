@@ -113,6 +113,12 @@ static inline double run_bank_sample(const A3FilterBank *bank, double st[A3_DSP_
     for (uint32_t s = 0; s < n; ++s) {
         const A3BiquadCoeffs *c = &bank->stages[s];
         double out = c->b0 * y + st[s][0];
+        if (!isfinite(out) || fabs(out) > 1e6) {
+            st[s][0] = 0.0;
+            st[s][1] = 0.0;
+            y = 0.0;
+            continue;
+        }
         st[s][0] = flush_denormal(c->b1 * y - c->a1 * out + st[s][1]);
         st[s][1] = flush_denormal(c->b2 * y - c->a2 * out);
         y = out;
@@ -154,6 +160,9 @@ void a3_dsp_reset_states(A3DSPContext *ctx) {
     if (!ctx) return;
     memset(ctx->stateCurrent, 0, sizeof(ctx->stateCurrent));
     memset(ctx->statePrevious, 0, sizeof(ctx->statePrevious));
+    ctx->bankFadePos = 1.0;
+    ctx->localPreviousSlot = A3_DSP_INVALID_SLOT;
+    atomic_store_explicit(&ctx->fadingOutBankIndex, A3_DSP_INVALID_SLOT, memory_order_release);
     ctx->startupFadePos = 0.0;
     ctx->injectFadePos = 0.0;
     ctx->injSwitchFadePos = 1.0;

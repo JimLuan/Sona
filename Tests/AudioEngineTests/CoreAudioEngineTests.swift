@@ -620,6 +620,86 @@ struct CoreAudioEngineTests {
             loudnessAlignEnabled: true
         )
     }
+
+    @Test("RealtimeDSPEngine skips redundant same-rate republish and serializes concurrent preset updates at 192 kHz")
+    func realtimeDSPEngineConcurrentPublishAndSameRateSkip() async throws {
+        let engine = try RealtimeDSPEngine(sampleRate: 192_000)
+        let freqs = (0..<64).map { i in 20.0 * pow(1000.0, Double(i) / 63.0) }
+        let mags = freqs.map { f in 8.0 * exp(-pow((f - 126.0) / 16.0, 2.0)) }
+        let curve = FrequencyResponseCurve(frequenciesHz: freqs, magnitudesDB: mags)
+
+        let gentle = PEQSolver.solve(response: curve, intensity: .gentle, sampleRate: 192_000).preset
+        let strong = PEQSolver.solve(response: curve, intensity: .strong, sampleRate: 192_000).preset
+
+        #expect(engine.applyPreset(gentle, sampleRate: 192_000))
+        let gen1 = engine.readTelemetry().publishedGeneration
+        #expect(gen1 > 0)
+
+        // Calling updateSampleRate with the exact same sample rate must not spuriously republish
+        engine.updateSampleRate(192_000)
+        let telAfterSameSR = engine.readTelemetry()
+        #expect(telAfterSameSR.publishedGeneration == gen1)
+
+        // Concurrent applyPreset + updateSampleRate across multiple tasks must not race or produce NaN/clipping
+        await withTaskGroup(of: Void.self) { group in
+            for i in 0..<8 {
+                let preset = (i % 2 == 0) ? gentle : strong
+                group.addTask {
+                    for _ in 0..<25 {
+                        _ = engine.applyPreset(preset, sampleRate: 192_000)
+                    }
+                }
+            }
+            group.addTask {
+                for rate in [48_000.0, 96_000.0, 192_000.0, 192_000.0] {
+                    engine.updateSampleRate(rate)
+                }
+            }
+        }
+
+        engine.updateSampleRate(192_000)
+        engine.setABMode(calibratedB: true)
+        engine.resetStates()
+        engine.resetTelemetry()
+
+        let frames = 512
+        let sine = (0..<frames).map { i -> Float in
+            Float(0.25 * sin(2.0 * .pi * 126.0 * Double(i) / 192_000.0))
+        }
+        var outL = [Float](repeating: 0, count: frames)
+        var outR = [Float](repeating: 0, count: frames)
+        for _ in 0..<40 {
+            engine.processPlanar(inL: sine, inR: sine, outL: &outL, outR: &outR)
+        }
+        let rawTel = engine.readRawTelemetry()
+        #expect(rawTel.maxOutputPeak <= 0.85)
+        #expect(rawTel.clippedSampleCount == 0)
+        #expect(rawTel.nonFiniteCount == 0)
+        #expect(rawTel.maxSlewRate <= 0.25)
+    }
+
+    @Test("ProcessTapController serializes concurrent start and stop calls without lingering state")
+    func processTapControllerConcurrentStartStopSerialization() async throws {
+        let engine = try RealtimeDSPEngine(sampleRate: 48_000)
+        let controller = ProcessTapController(dspEngine: engine)
+
+        await withTaskGroup(of: Void.self) { group in
+            for i in 0..<6 {
+                group.addTask {
+                    if i % 2 == 0 {
+                        try? await controller.start(targetOutputDeviceUID: "NON_EXISTENT_UID_\(i)")
+                    } else {
+                        await controller.stop()
+                    }
+                }
+            }
+        }
+
+        let running = await controller.isRunning
+        let uid = await controller.activeDeviceUID
+        #expect(running == false)
+        #expect(uid == nil)
+    }
 }
 
 private final class LockedDateBox: @unchecked Sendable {

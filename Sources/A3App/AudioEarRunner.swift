@@ -57,7 +57,16 @@ public struct AudioEarReport: Codable, Sendable {
     public let refMidBandDeltaDB: Double
     public let gate3SpectralBalanceAndAB: AudioEarGateStatus
 
-    // Gate 4: Diagnostic chart artifact paths
+    // Gate 4: Tap stop -> concurrent restart idle 500ms + B-mode playback + tier switch regression gate
+    public let restartIdleMaxOutputPeak: Float
+    public let restartIdleClippedSamples: UInt64
+    public let restartPlayMaxOutputPeak: Float
+    public let restartPlayClippedSamples: UInt64
+    public let restartPlayMaxSlewRate: Float
+    public let restartPlayNonFiniteCount: UInt64
+    public let gate4TapRestartStability: AudioEarGateStatus
+
+    // Diagnostic chart artifact paths
     public let waveformRawPath: String
     public let diagnosticDataPath: String
     public let diagnosticPlotPath: String
@@ -278,6 +287,71 @@ public enum AudioEarRunner {
             await tap.stop()
             await mic.stop()
 
+            // Step 4: Tap stop -> concurrent restart idle 500ms + B-mode playback + tier switching
+            fputs("[audio-ear 4/5] Running Tap stop->restart anti-oscillation & tier-switch regression gate...\n", stderr)
+            fflush(stderr)
+            try await Task.sleep(nanoseconds: 300_000_000)
+
+            let gentlePreset = LoudnessMatcher.auditionPreset(
+                from: PEQSolver.solve(response: pointA.curve, intensity: .gentle, sampleRate: effectiveSR).preset,
+                sampleRate: effectiveSR
+            )
+            let strongPreset = LoudnessMatcher.auditionPreset(
+                from: PEQSolver.solve(response: pointA.curve, intensity: .strong, sampleRate: effectiveSR).preset,
+                sampleRate: effectiveSR
+            )
+
+            // Deliberately fire two concurrent tap.start() calls to guard against actor-reentrancy IOProc duplication.
+            async let restartA: Void = tap.start(targetOutputDeviceUID: outDev.uid)
+            async let restartB: Void = tap.start(targetOutputDeviceUID: outDev.uid)
+            try await restartA
+            try await restartB
+
+            _ = dsp.applyPreset(gentlePreset, sampleRate: effectiveSR)
+            dsp.setLoudnessAlign(enabled: true)
+            dsp.setABMode(calibratedB: true)
+            try await Task.sleep(nanoseconds: 50_000_000)
+            dsp.resetTelemetry()
+            try await Task.sleep(nanoseconds: 500_000_000)
+            let restartIdleTel = dsp.readRawTelemetry()
+
+            dsp.resetTelemetry()
+            dsp.startInjection(samples: refTrack, channels: 2, loop: true)
+            try await Task.sleep(nanoseconds: 400_000_000)
+            _ = dsp.applyPreset(auditionPreset, sampleRate: effectiveSR)
+            try await Task.sleep(nanoseconds: 350_000_000)
+            _ = dsp.applyPreset(strongPreset, sampleRate: effectiveSR)
+            try await Task.sleep(nanoseconds: 350_000_000)
+            _ = dsp.applyPreset(gentlePreset, sampleRate: effectiveSR)
+            try await Task.sleep(nanoseconds: 350_000_000)
+            dsp.stopInjection()
+            try await Task.sleep(nanoseconds: 200_000_000)
+            let restartPlayTel = dsp.readRawTelemetry()
+
+            await tap.stop()
+
+            let restartIdleOK = restartIdleTel.totalBuffers > 5
+                && restartIdleTel.maxOutputPeak <= 0.10
+                && restartIdleTel.clippedSampleCount == 0
+                && restartIdleTel.nonFiniteCount == 0
+                && restartIdleTel.formatErrorCount == 0
+            let restartPlayOK = restartPlayTel.maxOutputPeak > 0.05
+                && restartPlayTel.maxOutputPeak <= 0.85
+                && restartPlayTel.clippedSampleCount == 0
+                && restartPlayTel.nonFiniteCount == 0
+                && restartPlayTel.maxSlewRate <= 0.25
+                && restartPlayTel.formatErrorCount == 0
+            let gate4Pass = restartIdleOK && restartPlayOK
+            let gate4 = AudioEarGateStatus(
+                passed: gate4Pass,
+                detail: String(
+                    format: "idlePeak=%.4f idleClip=%llu idleBufs=%llu playPeak=%.4f playClip=%llu playSlew=%.4f playNF=%llu err=%d",
+                    restartIdleTel.maxOutputPeak, restartIdleTel.clippedSampleCount, restartIdleTel.totalBuffers,
+                    restartPlayTel.maxOutputPeak, restartPlayTel.clippedSampleCount, restartPlayTel.maxSlewRate,
+                    restartPlayTel.nonFiniteCount, restartPlayTel.formatErrorCount
+                )
+            )
+
             // Analyze real room mic timeline
             fputs("[audio-ear 4/4] Analyzing digital telemetry + real-room waveform & spectrum...\n", stderr)
             fflush(stderr)
@@ -404,7 +478,7 @@ public enum AudioEarRunner {
             let diagJSON = try encoder.encode(diagData)
             try diagJSON.write(to: URL(fileURLWithPath: dataPath), options: .atomic)
 
-            let allPassed = gate1Pass && gate2Pass && gate3Pass
+            let allPassed = gate1Pass && gate2Pass && gate3Pass && gate4Pass
             return AudioEarReport(
                 timestampISO8601: iso,
                 status: allPassed ? "passed" : "failed",
@@ -446,6 +520,13 @@ public enum AudioEarRunner {
                 refBassBandDeltaDB: refBassDeltaDB,
                 refMidBandDeltaDB: refMidDeltaDB,
                 gate3SpectralBalanceAndAB: gate3,
+                restartIdleMaxOutputPeak: restartIdleTel.maxOutputPeak,
+                restartIdleClippedSamples: restartIdleTel.clippedSampleCount,
+                restartPlayMaxOutputPeak: restartPlayTel.maxOutputPeak,
+                restartPlayClippedSamples: restartPlayTel.clippedSampleCount,
+                restartPlayMaxSlewRate: restartPlayTel.maxSlewRate,
+                restartPlayNonFiniteCount: restartPlayTel.nonFiniteCount,
+                gate4TapRestartStability: gate4,
                 waveformRawPath: waveformPath,
                 diagnosticDataPath: dataPath,
                 diagnosticPlotPath: plotPath,
@@ -559,6 +640,10 @@ public enum AudioEarRunner {
             solvedFilterSectionCount: 0, solvedMakeupGainDB: 0, primaryPeakHz: 0,
             sweepBassPeakDeltaDB: 0, sweepMidBandDriftDB: 0, refBassBandDeltaDB: 0, refMidBandDeltaDB: 0,
             gate3SpectralBalanceAndAB: failed,
+            restartIdleMaxOutputPeak: 0, restartIdleClippedSamples: 0,
+            restartPlayMaxOutputPeak: 0, restartPlayClippedSamples: 0,
+            restartPlayMaxSlewRate: 0, restartPlayNonFiniteCount: 0,
+            gate4TapRestartStability: failed,
             waveformRawPath: waveformPath, diagnosticDataPath: dataPath, diagnosticPlotPath: plotPath,
             note: note
         )

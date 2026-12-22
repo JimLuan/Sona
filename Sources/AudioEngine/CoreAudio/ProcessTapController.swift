@@ -21,6 +21,29 @@ public actor ProcessTapController: ProcessTapControlling {
 
     private var _isRunning: Bool = false
     private var _activeDeviceUID: String?
+    /// Serializes async start()/stop() transitions across suspension points (e.g. verifyIOProcLiveness)
+    /// so Swift actor reentrancy can NEVER spawn duplicate IOProcs on the same A3DSPContext.
+    private var isLifecycleBusy: Bool = false
+    private var lifecycleWaiters: [CheckedContinuation<Void, Never>] = []
+
+    private func acquireLifecycleLock() async {
+        if !isLifecycleBusy {
+            isLifecycleBusy = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            lifecycleWaiters.append(continuation)
+        }
+    }
+
+    private func releaseLifecycleLock() {
+        if !lifecycleWaiters.isEmpty {
+            let next = lifecycleWaiters.removeFirst()
+            next.resume()
+        } else {
+            isLifecycleBusy = false
+        }
+    }
 
     public init(dspEngine: RealtimeDSPEngine) {
         self.dspEngine = dspEngine
@@ -114,11 +137,19 @@ public actor ProcessTapController: ProcessTapControlling {
     }
 
     public func start(targetOutputDeviceUID: String) async throws {
+        await acquireLifecycleLock()
+        defer { releaseLifecycleLock() }
+
         if _isRunning {
             if _activeDeviceUID == targetOutputDeviceUID {
                 return
             }
-            await stop()
+            emergencyTeardownSync()
+            _isRunning = false
+            _activeDeviceUID = nil
+        } else {
+            // Defensive: ensure no leftover handles exist before creating a new Tap/AggregateDevice.
+            emergencyTeardownSync()
         }
 
         guard let physicalDeviceID = CoreAudioHelpers.deviceID(forUID: targetOutputDeviceUID) else {
@@ -202,6 +233,19 @@ public actor ProcessTapController: ProcessTapControlling {
                 throw AudioEngineError.ioProcCreationFailed(ioStatus)
             }
 
+            // Register handles BEFORE AudioDeviceStart so signal/deinit teardown can never leak an IOProc.
+            let initialHandles = ActiveHandles(
+                tapID: tapID,
+                aggregateDeviceID: aggregateID,
+                ioProcID: createdIOProc,
+                physicalDeviceID: physicalDeviceID,
+                sampleRateListener: nil
+            )
+            handlesLock.withLock { handles in
+                handles = initialHandles
+            }
+            let handlesRegistered = true
+
             let baselineBuffers = dspEngine.readTelemetry().totalBuffers
             let startStatus = AudioDeviceStart(aggregateID, createdIOProc)
             guard startStatus == noErr else {
@@ -222,7 +266,7 @@ public actor ProcessTapController: ProcessTapControlling {
             var rateAddr = CoreAudioHelpers.makeAddress(selector: kAudioDevicePropertyNominalSampleRate)
             AudioObjectAddPropertyListenerBlock(physicalDeviceID, &rateAddr, listenerQueue, rateBlock)
 
-            let newHandles = ActiveHandles(
+            let updatedHandles = ActiveHandles(
                 tapID: tapID,
                 aggregateDeviceID: aggregateID,
                 ioProcID: createdIOProc,
@@ -230,30 +274,43 @@ public actor ProcessTapController: ProcessTapControlling {
                 sampleRateListener: rateBlock
             )
             handlesLock.withLock { handles in
-                handles = newHandles
+                handles = updatedHandles
             }
 
             _isRunning = true
             _activeDeviceUID = targetOutputDeviceUID
             dspEngine.setRunningState(true)
+            _ = handlesRegistered
         } catch {
-            // Guaranteed cleanup on partial startup failure so audio never stays muted.
-            if let createdIOProc = ioProcID, aggregateID != AudioObjectID(kAudioObjectUnknown) {
-                AudioDeviceStop(aggregateID, createdIOProc)
-                AudioDeviceDestroyIOProcID(aggregateID, createdIOProc)
+            // Guaranteed cleanup on partial startup failure so audio never stays muted or leaked.
+            let hadRegisteredHandles = handlesLock.withLock {
+                $0.aggregateDeviceID != AudioObjectID(kAudioObjectUnknown)
+                    || $0.tapID != AudioObjectID(kAudioObjectUnknown)
             }
-            if aggregateID != AudioObjectID(kAudioObjectUnknown) {
-                AudioHardwareDestroyAggregateDevice(aggregateID)
+            if hadRegisteredHandles {
+                emergencyTeardownSync()
+            } else {
+                if aggregateID != AudioObjectID(kAudioObjectUnknown) {
+                    if let createdIOProc = ioProcID {
+                        AudioDeviceStop(aggregateID, createdIOProc)
+                        AudioDeviceDestroyIOProcID(aggregateID, createdIOProc)
+                    }
+                    AudioHardwareDestroyAggregateDevice(aggregateID)
+                }
+                if tapID != AudioObjectID(kAudioObjectUnknown) {
+                    AudioHardwareDestroyProcessTap(tapID)
+                }
             }
-            if tapID != AudioObjectID(kAudioObjectUnknown) {
-                AudioHardwareDestroyProcessTap(tapID)
-            }
+            _isRunning = false
+            _activeDeviceUID = nil
             dspEngine.setRunningState(false)
             throw error
         }
     }
 
     public func stop() async {
+        await acquireLifecycleLock()
+        defer { releaseLifecycleLock() }
         emergencyTeardownSync()
         _isRunning = false
         _activeDeviceUID = nil

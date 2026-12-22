@@ -52,27 +52,30 @@ public final class RealtimeDSPEngine: RealtimeDSPControlling, @unchecked Sendabl
 
     public func updateSampleRate(_ sampleRate: Double) {
         guard sampleRate > 0 else { return }
-        let presetToRefresh: FilterPreset? = stateLock.withLock { state in
+        // Serialize publish_bank under stateLock so concurrent control threads
+        // (@MainActor, ProcessTapController, HAL sample-rate listener) can never
+        // race on slot selection. Skip redundant republish when sampleRate is unchanged.
+        stateLock.withLock { state in
+            let rateChanged = abs(state.sampleRate - sampleRate) >= 1e-6
             state.sampleRate = sampleRate
-            return state.currentPreset
-        }
-        a3_dsp_set_sample_rate(context, sampleRate)
-        if let preset = presetToRefresh {
-            var bank = Self.buildFilterBank(from: preset, sampleRate: sampleRate)
-            _ = a3_dsp_publish_bank(context, &bank)
+            a3_dsp_set_sample_rate(context, sampleRate)
+            if rateChanged, let preset = state.currentPreset {
+                var bank = Self.buildFilterBank(from: preset, sampleRate: sampleRate)
+                _ = a3_dsp_publish_bank(context, &bank)
+            }
         }
     }
 
     @discardableResult
     public func applyPreset(_ preset: FilterPreset, sampleRate: Double) -> Bool {
-        let effectiveRate = sampleRate > 0 ? sampleRate : currentSampleRate()
-        stateLock.withLock { state in
+        return stateLock.withLock { state in
+            let effectiveRate = sampleRate > 0 ? sampleRate : state.sampleRate
             state.currentPreset = preset
             state.sampleRate = effectiveRate
+            a3_dsp_set_sample_rate(context, effectiveRate)
+            var bank = Self.buildFilterBank(from: preset, sampleRate: effectiveRate)
+            return a3_dsp_publish_bank(context, &bank)
         }
-        a3_dsp_set_sample_rate(context, effectiveRate)
-        var bank = Self.buildFilterBank(from: preset, sampleRate: effectiveRate)
-        return a3_dsp_publish_bank(context, &bank)
     }
 
     public func setABMode(calibratedB: Bool) {

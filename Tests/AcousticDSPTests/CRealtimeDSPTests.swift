@@ -341,4 +341,100 @@ struct CRealtimeDSPTests {
         #expect(telReset.maxSlewRate == 0)
         #expect(telReset.nonFiniteCount == 0)
     }
+
+    @Test("192 kHz resetStates + gentle/standard/strong tier switching stays bounded without clipping or oscillation")
+    func highSampleRateRestartAndTierSwitchingStability() {
+        let sampleRate = 192_000.0
+        guard let ctx = a3_dsp_create(sampleRate) else {
+            Issue.record("Failed to create DSP context at 192 kHz")
+            return
+        }
+        defer { a3_dsp_destroy(ctx) }
+
+        // Build a realistic room curve with strong bass modal peaks (typical desktop speaker @ 126 Hz & 180 Hz)
+        let freqs = (0..<96).map { i in 20.0 * pow(1000.0, Double(i) / 95.0) }
+        let mags = freqs.map { f -> Double in
+            let p1 = 9.5 * exp(-pow((f - 126.0) / 14.0, 2.0))
+            let p2 = 6.0 * exp(-pow((f - 185.0) / 20.0, 2.0))
+            return p1 + p2
+        }
+        let curve = FrequencyResponseCurve(frequenciesHz: freqs, magnitudesDB: mags)
+
+        let intensities: [CalibrationIntensity] = [.gentle, .standard, .strong]
+        let presets: [CalibrationIntensity: FilterPreset] = Dictionary(uniqueKeysWithValues: intensities.map { tier in
+            let raw = PEQSolver.solve(response: curve, intensity: tier, sampleRate: sampleRate).preset
+            return (tier, LoudnessMatcher.auditionPreset(from: raw, sampleRate: sampleRate))
+        })
+
+        let refTrack = ReferenceTrackSynthesizer.synthesizeAuditionLoop(
+            sampleRate: sampleRate,
+            durationSeconds: 1.5,
+            channels: 2
+        )
+
+        func makeBank(_ preset: FilterPreset) -> A3FilterBank {
+            var bank = A3FilterBank()
+            bank.stageCount = UInt32(min(preset.sections.count, Int(A3_DSP_MAX_STAGES)))
+            bank.makeupGainLinear = pow(10.0, preset.makeupGainDB / 20.0)
+            withUnsafeMutablePointer(to: &bank.stages) { ptr in
+                ptr.withMemoryRebound(to: A3BiquadCoeffs.self, capacity: Int(A3_DSP_MAX_STAGES)) { buf in
+                    for i in 0..<Int(bank.stageCount) {
+                        let c = PEQSolver.biquadCoefficients(for: preset.sections[i], sampleRate: sampleRate)
+                        buf[i] = A3BiquadCoeffs(b0: c.b0, b1: c.b1, b2: c.b2, a1: c.a1, a2: c.a2)
+                    }
+                }
+            }
+            return bank
+        }
+
+        let blockFrames = 512
+        let zeros = [Float](repeating: 0, count: blockFrames)
+        var outL = [Float](repeating: 0, count: blockFrames)
+        var outR = [Float](repeating: 0, count: blockFrames)
+
+        // Simulate 3 consecutive stop -> resetStates -> start cycles with idle + B-mode playback + tier switching
+        for cycle in 0..<3 {
+            a3_dsp_reset_states(ctx)
+            var gentleBank = makeBank(presets[.gentle]!)
+            #expect(a3_dsp_publish_bank(ctx, &gentleBank))
+            a3_dsp_set_ab_mode(ctx, 1)
+            a3_dsp_set_loudness_align(ctx, 1)
+            a3_dsp_reset_telemetry(ctx)
+
+            // Idle phase (~250 ms at 192 kHz = ~94 blocks)
+            for _ in 0..<94 {
+                a3_dsp_process_planar(ctx, zeros, zeros, &outL, &outR, UInt32(blockFrames))
+            }
+            let idleTel = a3_dsp_read_telemetry(ctx)
+            #expect(idleTel.maxOutputPeak <= 1e-5, "Cycle \(cycle) idle output leaked: \(idleTel.maxOutputPeak)")
+            #expect(idleTel.clippedSampleCount == 0)
+            #expect(idleTel.nonFiniteCount == 0)
+
+            // Playback + tier switches across gentle -> standard -> strong -> gentle
+            a3_dsp_reset_telemetry(ctx)
+            refTrack.withUnsafeBufferPointer { buf in
+                a3_dsp_start_injection(ctx, buf.baseAddress!, UInt64(refTrack.count / 2), 2, 1)
+            }
+
+            let tierOrder: [CalibrationIntensity] = [.gentle, .standard, .strong, .gentle]
+            for tier in tierOrder {
+                var bank = makeBank(presets[tier]!)
+                #expect(a3_dsp_publish_bank(ctx, &bank))
+                for _ in 0..<45 {
+                    a3_dsp_process_planar(ctx, zeros, zeros, &outL, &outR, UInt32(blockFrames))
+                }
+            }
+            a3_dsp_stop_injection(ctx)
+            for _ in 0..<25 {
+                a3_dsp_process_planar(ctx, zeros, zeros, &outL, &outR, UInt32(blockFrames))
+            }
+
+            let playTel = a3_dsp_read_telemetry(ctx)
+            #expect(playTel.maxOutputPeak > 0.05)
+            #expect(playTel.maxOutputPeak <= 0.85, "Cycle \(cycle) peak exceeded 0.85: \(playTel.maxOutputPeak)")
+            #expect(playTel.clippedSampleCount == 0, "Cycle \(cycle) clipped samples: \(playTel.clippedSampleCount)")
+            #expect(playTel.nonFiniteCount == 0, "Cycle \(cycle) nonFinite: \(playTel.nonFiniteCount)")
+            #expect(playTel.maxSlewRate <= 0.25, "Cycle \(cycle) maxSlew exceeded 0.25: \(playTel.maxSlewRate)")
+        }
+    }
 }
