@@ -468,11 +468,12 @@ public actor CalibrationOrchestrator: CalibrationOrchestrating {
             || (outputTelemetry.outputPeak >= 1e-4)
         let outputSilentAtTap = (tapController != nil) && !producedNonZeroOutput
         let noAcousticRise = (peakDB < -33.0) && (deltaDB < 3.0)
-        // SNR-aware low-volume check: below -42 dBFS is always too weak; between -42 and -33 dBFS,
-        // allow quiet-room captures when both sustained RMS rise (>= 15 dB) and peak rise (>= 22 dB)
-        // above ambient noise floor confirm clear physical acoustic coupling.
-        let hasClearAcousticRise = (rmsRiseDB >= 15.0) && (deltaDB >= 22.0)
-        let isVolumeTooLow = (peakDB < -42.0) || (peakDB < -33.0 && !hasClearAcousticRise)
+        // SNR-aware low-volume check aligned to -18.0 dBFS gentle pink noise:
+        // below -48 dBFS is always too weak; between -48 and -33 dBFS, allow quiet-room captures
+        // when both sustained RMS rise (>= 10 dB) and peak rise (>= 16 dB) above ambient noise floor
+        // confirm clear physical acoustic coupling and sufficient FFT processing gain for sweeps.
+        let hasClearAcousticRise = (rmsRiseDB >= 10.0) && (deltaDB >= 16.0)
+        let isVolumeTooLow = (peakDB < -48.0) || (peakDB < -33.0 && !hasClearAcousticRise)
 
         let (issue, status): (AudioEnvironmentIssue?, String)
         if peakDB >= -0.5 {

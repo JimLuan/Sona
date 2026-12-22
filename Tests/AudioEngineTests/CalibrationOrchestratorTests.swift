@@ -325,38 +325,64 @@ struct CalibrationOrchestratorTests {
         #expect(quietRoomResult.passed)
         #expect(quietRoomResult.issue == nil)
 
-        // 2. Very weak absolute signal (< -42 dBFS) still blocked as .volumeTooLow even in a quiet room
+        // 1b. Quiet room (-65 dBFS) with gentle -18 dBFS pink noise (playbackRMS = -52 dBFS, peak = -42.5 dBFS;
+        // rmsRise = +13 dB >= 10 dB, delta = +22.5 dB >= 16 dB) => PASS
+        let gentlePinkNoiseQuietRoomMic = SyntheticMicProvider { _, phase in
+            if phase == .noiseCheck {
+                let amp = Float(pow(10.0, -65.0 / 20.0))
+                return CapturedAudioBuffer(samples: [Float](repeating: amp, count: 4800), sampleRate: 48_000, sourceKind: .usbMeasurement)
+            }
+            return makeBuffer(rmsDBFS: -52.0, peakDBFS: -42.5)
+        }
+        let gentlePinkResult = try await orchestrator.runEnvironmentCheck(mic: gentlePinkNoiseQuietRoomMic)
+        #expect(gentlePinkResult.passed)
+        #expect(gentlePinkResult.issue == nil)
+
+        // 2. Very weak absolute signal (< -48 dBFS, e.g. -49 dBFS) still blocked as .volumeTooLow even in a quiet room
         let veryWeakMic = SyntheticMicProvider { _, phase in
             if phase == .noiseCheck {
                 let amp = Float(pow(10.0, -67.0 / 20.0))
                 return CapturedAudioBuffer(samples: [Float](repeating: amp, count: 4800), sampleRate: 48_000, sourceKind: .usbMeasurement)
             }
-            return makeBuffer(rmsDBFS: -46.0, peakDBFS: -43.0)
+            return makeBuffer(rmsDBFS: -54.0, peakDBFS: -49.0)
         }
         let veryWeakResult = try await orchestrator.runEnvironmentCheck(mic: veryWeakMic)
         #expect(!veryWeakResult.passed)
         #expect(veryWeakResult.issue == .volumeTooLow)
 
-        // 3. Noisier room (-48 dBFS) with insufficient relative rise (-36 dBFS, +12 dB < 15 dB) => .volumeTooLow
+        // 3. Noisier room (-45 dBFS) with insufficient relative rise (playbackRMS = -39 dBFS, +6 dB < 10 dB;
+        // peak = -36 dBFS, +9 dB < 16 dB) => .volumeTooLow
         let insufficientRiseMic = SyntheticMicProvider { _, phase in
-            let amp: Float = (phase == .noiseCheck) ? pow(10.0, -48.0 / 20.0) : pow(10.0, -36.0 / 20.0)
-            return CapturedAudioBuffer(samples: [Float](repeating: amp, count: 4800), sampleRate: 48_000, sourceKind: .usbMeasurement)
+            if phase == .noiseCheck {
+                let amp = Float(pow(10.0, -45.0 / 20.0))
+                return CapturedAudioBuffer(samples: [Float](repeating: amp, count: 4800), sampleRate: 48_000, sourceKind: .usbMeasurement)
+            }
+            return makeBuffer(rmsDBFS: -39.0, peakDBFS: -36.0)
         }
         let insufficientRiseResult = try await orchestrator.runEnvironmentCheck(mic: insufficientRiseMic)
         #expect(!insufficientRiseResult.passed)
         #expect(insufficientRiseResult.issue == .volumeTooLow)
 
-        // 4. Peak-only spike (-35 dBFS peak, +32 dB) without sustained RMS rise (-55 dBFS RMS, +12 dB < 15 dB) => .volumeTooLow
+        // 4. Peak-only spike (-35 dBFS peak, +32 dB) without sustained RMS rise (-59 dBFS RMS, +8 dB < 10 dB) => .volumeTooLow
         let lowRMSRiseMic = SyntheticMicProvider { _, phase in
             if phase == .noiseCheck {
                 let amp = Float(pow(10.0, -67.0 / 20.0))
                 return CapturedAudioBuffer(samples: [Float](repeating: amp, count: 4800), sampleRate: 48_000, sourceKind: .usbMeasurement)
             }
-            return makeBuffer(rmsDBFS: -55.0, peakDBFS: -35.0)
+            return makeBuffer(rmsDBFS: -59.0, peakDBFS: -35.0)
         }
         let lowRMSRiseResult = try await orchestrator.runEnvironmentCheck(mic: lowRMSRiseMic)
         #expect(!lowRMSRiseResult.passed)
         #expect(lowRMSRiseResult.issue == .volumeTooLow)
+
+        // 5. Silent / no acoustic rise (noise = -41.5 dBFS, peak = -40.0 dBFS, delta = +1.5 dB < 3 dB) => .outputNotReady
+        let noAcousticRiseMic = SyntheticMicProvider { _, phase in
+            let amp: Float = (phase == .noiseCheck) ? pow(10.0, -41.5 / 20.0) : pow(10.0, -40.0 / 20.0)
+            return CapturedAudioBuffer(samples: [Float](repeating: amp, count: 4800), sampleRate: 48_000, sourceKind: .usbMeasurement)
+        }
+        let noAcousticRiseResult = try await orchestrator.runEnvironmentCheck(mic: noAcousticRiseMic)
+        #expect(!noAcousticRiseResult.passed)
+        #expect(noAcousticRiseResult.issue == .outputNotReady)
     }
 
     @Test("Full A/B closed-loop calibration converges across 2 rounds in resonant synthetic room")
