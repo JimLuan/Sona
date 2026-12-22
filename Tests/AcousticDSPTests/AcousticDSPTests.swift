@@ -160,7 +160,7 @@ struct AcousticDSPTests {
 
             for s in preset.sections {
                 #expect(s.frequencyHz >= 25.0 && s.frequencyHz <= 300.0)
-                #expect(s.gainDB <= 0.0 && s.gainDB >= tier.maxCutDB - 1e-6)
+                #expect(s.gainDB <= 0.0 && s.gainDB >= (s.type == .lowShelf ? tier.maxLowShelfCutDB : tier.maxCutDB) - 1e-6)
                 #expect(s.q >= 0.8 && s.q <= tier.maxQ + 1e-6)
             }
 
@@ -199,7 +199,7 @@ struct AcousticDSPTests {
         #expect(abs(track[track.count - 1]) < 1e-4)
     }
 
-    @Test("PEQSolver enforces Harman target curve, F3 rolloff adaptation, minQ >= 2.0, 3.0x over-cut penalty, and -8/-12.5/-16 dB combined cut caps")
+    @Test("PEQSolver enforces Harman target curve, F3 rolloff adaptation, minQ >= 2.0, 3.0x over-cut penalty, and -12/-22/-26 dB combined cut caps")
     func peqSolverCombinedCutCapAndMinQ() {
         #expect(PEQSolver.minQ == 2.0)
         #expect(PEQSolver.overCutPenaltyWeight == 3.0)
@@ -225,9 +225,9 @@ struct AcousticDSPTests {
         let denseLowGrid = Deconvolver.canonicalFrequencyGrid(count: 256, minHz: 25.0, maxHz: 300.0)
 
         let expectedCaps: [CalibrationIntensity: Double] = [
-            .gentle: -8.0,
-            .standard: -12.5,
-            .strong: -16.0,
+            .gentle: -12.0,
+            .standard: -22.0,
+            .strong: -26.0,
         ]
 
         for tier in CalibrationIntensity.allCases {
@@ -237,8 +237,13 @@ struct AcousticDSPTests {
             #expect(!preset.sections.isEmpty)
 
             for s in preset.sections {
-                #expect(s.q >= 2.0 - 1e-6)
-                #expect(s.gainDB <= 0.0)
+                if s.type == .lowShelf {
+                    #expect(s.q >= PEQSolver.lowShelfMinQ - 1e-6 && s.q <= PEQSolver.lowShelfMaxQ + 1e-6)
+                    #expect(s.gainDB <= 0.0 && s.gainDB >= tier.maxLowShelfCutDB - 1e-6)
+                } else {
+                    #expect(s.q >= 2.0 - 1e-6)
+                    #expect(s.gainDB <= 0.0 && s.gainDB >= tier.maxCutDB - 1e-6)
+                }
             }
 
             let minCombined = denseLowGrid
@@ -331,5 +336,61 @@ struct AcousticDSPTests {
         let sbirCurve = FrequencyResponseCurve(frequenciesHz: grid, magnitudesDB: sbirMags)
         let sbirF3 = PEQSolver.detectLowFrequencyCutoffHz(from: sbirCurve)
         #expect(sbirF3 == PEQSolver.minFilterHz)
+    }
+
+    @Test("Open room with isolated narrowband standing waves does NOT false-trigger boundary low-shelf")
+    func isolatedStandingWavesDoNotTriggerLowShelf() {
+        let grid = Deconvolver.canonicalFrequencyGrid()
+        // Open-room response matching Harman baseline + two isolated narrowband standing waves (68 Hz, 138 Hz)
+        let mags = grid.map { f -> Double in
+            var db = PEQSolver.harmanTargetOffsetDB(at: f)
+            db += 11.0 * exp(-pow(log2(f / 68.0) / 0.09, 2.0))
+            db += 9.5 * exp(-pow(log2(f / 138.0) / 0.08, 2.0))
+            return db
+        }
+        let openRoomCurve = FrequencyResponseCurve(frequenciesHz: grid, magnitudesDB: mags)
+        let solved = PEQSolver.solveAllPresets(response: openRoomCurve, sampleRate: 48_000.0)
+
+        for tier in CalibrationIntensity.allCases {
+            let preset = solved.presets[tier]!
+            #expect(!preset.sections.isEmpty)
+            #expect(
+                preset.sections.allSatisfy { $0.type == .peaking },
+                "Isolated narrowband modes in an open room must not trigger .lowShelf (tier=\(tier))"
+            )
+        }
+    }
+
+    @Test("Legacy BiquadSection JSON without type field decodes seamlessly as .peaking and lowShelf round-trips")
+    func legacyBiquadSectionJSONBackwardCompatibility() throws {
+        let id = UUID()
+        let legacyJSON = """
+        {
+          "id": "\(id.uuidString)",
+          "frequencyHz": 112.5,
+          "gainDB": -7.5,
+          "q": 4.2
+        }
+        """
+        let decodedLegacy = try JSONDecoder().decode(BiquadSection.self, from: Data(legacyJSON.utf8))
+        #expect(decodedLegacy.id == id)
+        #expect(decodedLegacy.type == .peaking)
+        #expect(abs(decodedLegacy.frequencyHz - 112.5) < 1e-9)
+        #expect(abs(decodedLegacy.gainDB - (-7.5)) < 1e-9)
+        #expect(abs(decodedLegacy.q - 4.2) < 1e-9)
+
+        let shelf = BiquadSection(type: .lowShelf, frequencyHz: 175.0, gainDB: -10.5, q: PEQSolver.lowShelfDefaultQ)
+        let encoded = try JSONEncoder().encode(shelf)
+        let decodedShelf = try JSONDecoder().decode(BiquadSection.self, from: encoded)
+        #expect(decodedShelf == shelf)
+        #expect(decodedShelf.type == .lowShelf)
+
+        // Verify RBJ low-shelf DC attenuation matches gainDB and Nyquist/high-band approaches 0 dB
+        let magDC = PEQSolver.magnitudeDB(of: shelf, at: 20.0, sampleRate: 48_000.0)
+        let magCorner = PEQSolver.magnitudeDB(of: shelf, at: 175.0, sampleRate: 48_000.0)
+        let magHigh = PEQSolver.magnitudeDB(of: shelf, at: 2_000.0, sampleRate: 48_000.0)
+        #expect(abs(magDC - (-10.5)) < 0.15)
+        #expect(abs(magCorner - (-5.25)) < 0.25)
+        #expect(abs(magHigh) < 0.05)
     }
 }

@@ -98,6 +98,21 @@ struct RealAcousticPhysicsClosedLoopTests {
             self.a2 = (1.0 - alpha) / a0
         }
 
+        init(lowShelfFrequencyHz: Double, gainDB: Double, q: Double, sampleRate: Double) {
+            let a = pow(10.0, gainDB / 40.0)
+            let omega = 2.0 * Double.pi * lowShelfFrequencyHz / sampleRate
+            let sinW = sin(omega)
+            let cosW = cos(omega)
+            let alpha = sinW / (2.0 * q)
+            let twoSqrtAAlpha = 2.0 * sqrt(a) * alpha
+            let a0 = (a + 1.0) + (a - 1.0) * cosW + twoSqrtAAlpha
+            self.b0 = (a * ((a + 1.0) - (a - 1.0) * cosW + twoSqrtAAlpha)) / a0
+            self.b1 = (2.0 * a * ((a - 1.0) - (a + 1.0) * cosW)) / a0
+            self.b2 = (a * ((a + 1.0) - (a - 1.0) * cosW - twoSqrtAAlpha)) / a0
+            self.a1 = (-2.0 * ((a - 1.0) + (a + 1.0) * cosW)) / a0
+            self.a2 = ((a + 1.0) + (a - 1.0) * cosW - twoSqrtAAlpha) / a0
+        }
+
         mutating func process(_ x: Double) -> Double {
             let y = b0 * x + z1
             z1 = b1 * x - a1 * y + z2
@@ -475,11 +490,13 @@ struct RealAcousticPhysicsClosedLoopTests {
     private static func simulateDesktopSoundbarRoomCapture(
         playbackSignal192k: [Float],
         roomModes: [(frequencyHz: Double, gainDB: Double, q: Double)],
+        boundaryShelf: (frequencyHz: Double, gainDB: Double, q: Double)? = nil,
         sbirDipHz: Double = 380.0,
         sbirDipDB: Double = -8.0,
         speakerF3Hz: Double = 75.0,
         playbackSampleRate: Double = 192_000.0,
         micSampleRate: Double = 48_000.0,
+        acousticGain: Double = 0.10,
         noiseFloorRMS: Float = 0.0003,
         noiseSeed: UInt64 = 0xD357_0B01
     ) -> CapturedAudioBuffer {
@@ -497,6 +514,16 @@ struct RealAcousticPhysicsClosedLoopTests {
                 sampleRate: playbackSampleRate
             )
         )
+
+        // Optional quarter/eighth-space broadband wall/desk boundary loading low-shelf
+        var boundaryFilter: BiquadFilter? = boundaryShelf.map { shelf in
+            BiquadFilter(
+                lowShelfFrequencyHz: shelf.frequencyHz,
+                gainDB: shelf.gainDB,
+                q: shelf.q,
+                sampleRate: playbackSampleRate
+            )
+        }
 
         // Minimum-phase room standing wave modes
         var modeFilters = roomModes.map { mode in
@@ -519,13 +546,14 @@ struct RealAcousticPhysicsClosedLoopTests {
         captured.reserveCapacity(playbackSignal192k.count / decimation + 1)
 
         var noise = DeterministicNoise(seed: noiseSeed)
-        // Attenuate (-20 dB) so +18 dB (8x) room mode never clips 0 dBFS
-        let acousticGain = 0.10
 
         for idx in 0..<playbackSignal192k.count {
             var s = Double(playbackSignal192k[idx]) * acousticGain
             s = hpf1.process(s)
             s = hpf2.process(s)
+            if boundaryFilter != nil {
+                s = boundaryFilter!.process(s)
+            }
             s = sbirAllPass.process(s)
             s = sbirDip.process(s)
             for fIdx in modeFilters.indices {
@@ -833,6 +861,229 @@ struct RealAcousticPhysicsClosedLoopTests {
         #expect(
             transientAfter.preRingingRatioDB <= -25.0,
             Comment(rawValue: "Pre-ringing must remain strictly controlled <= -25 dB (before=\(transientBefore.preRingingRatioDB) dB, after=\(transientAfter.preRingingRatioDB) dB)")
+        )
+    }
+
+    @Test("Wall/desk strong boundary-loaded soundbar (+12 dB <180 Hz shelf + 105/145 Hz modes ~+25 dB peak + 1-10 kHz comb) converges to Harman target via two-stage Low-Shelf + PEQ")
+    func wallDeskBoundaryLoadedSoundbarClosedLoop() async throws {
+        let playbackSR = 192_000.0
+        let micSR = 48_000.0
+        let boundaryShelf = (frequencyHz: 180.0, gainDB: 12.0, q: PEQSolver.lowShelfDefaultQ)
+        let centerModes: [(frequencyHz: Double, gainDB: Double, q: Double)] = [
+            (frequencyHz: 105.0, gainDB: 13.0, q: 4.5),
+            (frequencyHz: 145.0, gainDB: 14.0, q: 5.0),
+        ]
+
+        let sweep192k = SweepGenerator.generateCalibrationSweep(
+            config: SweepConfiguration(sampleRate: playbackSR)
+        ).fullSignal
+        let stimulus48k = SweepGenerator.generateCalibrationSweep(
+            config: SweepConfiguration(sampleRate: micSR)
+        )
+
+        let analyzer = DefaultCalibrationAcousticAnalyzer()
+        let dsp = try RealtimeDSPEngine(sampleRate: playbackSR)
+
+        // 3-point A-state physical capture (192 kHz -> 48 kHz) with quarter/eighth-space boundary loading
+        let captureCenterA = Self.simulateDesktopSoundbarRoomCapture(
+            playbackSignal192k: sweep192k,
+            roomModes: centerModes,
+            boundaryShelf: boundaryShelf,
+            playbackSampleRate: playbackSR,
+            micSampleRate: micSR,
+            acousticGain: 0.04,
+            noiseFloorRMS: 0.00004,
+            noiseSeed: 0xC101
+        )
+        let captureLeftA = Self.simulateDesktopSoundbarRoomCapture(
+            playbackSignal192k: sweep192k,
+            roomModes: [
+                (frequencyHz: 105.0, gainDB: 12.6, q: 4.5),
+                (frequencyHz: 145.0, gainDB: 13.6, q: 5.0),
+            ],
+            boundaryShelf: boundaryShelf,
+            playbackSampleRate: playbackSR,
+            micSampleRate: micSR,
+            acousticGain: 0.04,
+            noiseFloorRMS: 0.00004,
+            noiseSeed: 0xC202
+        )
+        let captureRightA = Self.simulateDesktopSoundbarRoomCapture(
+            playbackSignal192k: sweep192k,
+            roomModes: [
+                (frequencyHz: 105.0, gainDB: 13.3, q: 4.5),
+                (frequencyHz: 145.0, gainDB: 14.2, q: 5.0),
+            ],
+            boundaryShelf: boundaryShelf,
+            playbackSampleRate: playbackSR,
+            micSampleRate: micSR,
+            acousticGain: 0.04,
+            noiseFloorRMS: 0.00004,
+            noiseSeed: 0xC303
+        )
+
+        let deconvCenterA = Deconvolver.deconvolve(
+            recording: captureCenterA.samples,
+            recordingSampleRate: micSR,
+            stimulus: stimulus48k
+        )
+        let measCenterA = analyzer.analyzeSweepCapture(captureCenterA, position: .center)
+        let measLeftA = analyzer.analyzeSweepCapture(captureLeftA, position: .left)
+        let measRightA = analyzer.analyzeSweepCapture(captureRightA, position: .right)
+
+        let avgCurve = analyzer.computePowerAverageCurve(from: [measCenterA, measLeftA, measRightA])
+        let lfCutoffHz = PEQSolver.detectLowFrequencyCutoffHz(from: avgCurve)
+        let targetCurve = analyzer.computeTargetCurve(from: avgCurve)
+        let solvedPresets = analyzer.solveInitialPresets(averagedCurve: avgCurve, targetCurve: targetCurve)
+        let initialStandard = try #require(solvedPresets[.standard])
+
+        // 1. Auto-triggers 1 .lowShelf + >= 1 .peaking section
+        let initialShelves = initialStandard.sections.filter { $0.type == .lowShelf }
+        let initialPeakings = initialStandard.sections.filter { $0.type == .peaking }
+        #expect(initialShelves.count == 1, "Boundary-loaded room must trigger exactly 1 .lowShelf, got \(initialShelves.count)")
+        #expect(!initialPeakings.isEmpty, "Boundary-loaded room must also engage narrowband .peaking filters")
+
+        // Closed-loop B-state verification through real CRealtimeDSP + +-8 dB 1-10 kHz handheld mic comb filtering
+        let lastDeconvBBox = DeconvBox()
+        let outcome = try await ClosedLoopRefiner.verifyAndRefine(
+            H_A_center: measCenterA.curve,
+            H_A_avg: avgCurve,
+            targetCurve: targetCurve,
+            initialPreset: initialStandard,
+            intensity: .standard,
+            sampleRate: playbackSR,
+            maxRounds: 2
+        ) { verificationPreset in
+            #expect(verificationPreset.makeupGainDB == 0.0)
+            #expect(dsp.applyPreset(verificationPreset, sampleRate: playbackSR))
+
+            let filteredSweep192k = Self.processThroughCRealtimeDSP(
+                signal: sweep192k,
+                dsp: dsp,
+                calibratedB: true,
+                loudnessAlign: false
+            )
+            let captureCenterB = Self.simulateDesktopSoundbarRoomCapture(
+                playbackSignal192k: filteredSweep192k,
+                roomModes: centerModes,
+                boundaryShelf: boundaryShelf,
+                playbackSampleRate: playbackSR,
+                micSampleRate: micSR,
+                acousticGain: 0.04,
+                noiseFloorRMS: 0.00004,
+                noiseSeed: 0xD404
+            )
+            let deconvB = Deconvolver.deconvolve(
+                recording: captureCenterB.samples,
+                recordingSampleRate: micSR,
+                stimulus: stimulus48k
+            )
+            lastDeconvBBox.result = deconvB
+
+            let perturbedMags = zip(deconvB.curve.frequenciesHz, deconvB.curve.magnitudesDB).map { f, db -> Double in
+                guard f >= 1_000.0 && f <= 10_000.0 else { return db }
+                let combRipple = 8.0 * sin(2.0 * Double.pi * f / 1_200.0)
+                return db + combRipple
+            }
+            return FrequencyResponseCurve(
+                frequenciesHz: deconvB.curve.frequenciesHz,
+                magnitudesDB: perturbedMags,
+                sampleRate: deconvB.curve.sampleRate
+            )
+        }
+
+        let deconvCenterB = try #require(lastDeconvBBox.result)
+        let finalSections = outcome.finalPreset.sections
+        #expect(finalSections.filter { $0.type == .lowShelf }.count == 1)
+        #expect(!finalSections.filter { $0.type == .peaking }.isEmpty)
+
+        // 2. Frequency-domain industry-standard convergence gates
+        #expect(outcome.report.verified, "Boundary-loaded closed-loop verification must pass")
+        #expect(!outcome.report.flatRoomBypass, "Boundary-loaded room must not trigger flat-room bypass")
+        #expect(
+            outcome.report.peakExcessAfterDB <= 4.5,
+            Comment(rawValue: "peakExcessAfterDB must be <= 4.5 dB, got \(outcome.report.peakExcessAfterDB) dB (before=\(outcome.report.peakExcessBeforeDB) dB)")
+        )
+        #expect(
+            outcome.report.stdDevAfterDB <= 2.8,
+            Comment(rawValue: "stdDevAfterDB must be <= 2.8 dB, got \(outcome.report.stdDevAfterDB) dB (before=\(outcome.report.stdDevBeforeDB) dB)")
+        )
+
+        let activeLowGrid = Deconvolver.canonicalFrequencyGrid(count: 128, minHz: max(25.0, lfCutoffHz), maxHz: 300.0)
+        var maxOverCutDB = 0.0
+        for f in activeLowGrid {
+            let aDB = avgCurve.magnitudeDB(at: f) ?? 0.0
+            let bDB = outcome.report.H_B_est.magnitudeDB(at: f) ?? 0.0
+            let tDB = targetCurve.magnitudeDB(at: f) ?? 0.0
+            let preExistingDip = max(0.0, tDB - aDB)
+            let afterDip = max(0.0, tDB - bDB)
+            let overCut = max(0.0, afterDip - preExistingDip)
+            maxOverCutDB = max(maxOverCutDB, overCut)
+        }
+        #expect(
+            maxOverCutDB <= 1.5,
+            Comment(rawValue: "maxOverCut must be <= 1.5 dB, got \(maxOverCutDB) dB")
+        )
+        #expect(
+            outcome.report.midHighDeltaDB <= 0.5,
+            Comment(rawValue: "midHighDeltaDB must be <= 0.5 dB, got \(outcome.report.midHighDeltaDB) dB")
+        )
+        var maxHighBandFilterShift = 0.0
+        for fHigh in [400.0, 500.0, 750.0, 1_000.0, 2_000.0, 4_000.0] {
+            let shift = abs(PEQSolver.combinedMagnitudeDB(of: finalSections, at: fHigh, sampleRate: playbackSR))
+            maxHighBandFilterShift = max(maxHighBandFilterShift, shift)
+            #expect(
+                shift <= 0.5 + 1e-6,
+                Comment(rawValue: "Filter shift at \(fHigh) Hz must be <= 0.5 dB, got \(shift) dB")
+            )
+        }
+
+        // 3. Time-domain transient & Schroeder EDC gates
+        let transientBefore = Self.computeLowBandTransientMetrics(
+            impulseResponse: deconvCenterA.impulseResponse,
+            peakIndex: deconvCenterA.peakIndex,
+            sampleRate: micSR
+        )
+        let transientAfter = Self.computeLowBandTransientMetrics(
+            impulseResponse: deconvCenterB.impulseResponse,
+            peakIndex: deconvCenterB.peakIndex,
+            sampleRate: micSR
+        )
+
+        print(
+            String(
+                format: "[WallDeskBoundaryPhysics] sections=%d(shelf=%d,peq=%d) lfCutoff=%.1fHz stdDev=%.2f->%.2fdB peakExcess=%.2f->%.2fdB maxOverCut=%.2fdB midHighDelta=%.3fdB highShift=%.3fdB | tailRatio=%.2f->%.2fdB EDC_T20=%.1f->%.1fms preRing=%.2f->%.2fdB",
+                finalSections.count,
+                finalSections.filter { $0.type == .lowShelf }.count,
+                finalSections.filter { $0.type == .peaking }.count,
+                lfCutoffHz,
+                outcome.report.stdDevBeforeDB,
+                outcome.report.stdDevAfterDB,
+                outcome.report.peakExcessBeforeDB,
+                outcome.report.peakExcessAfterDB,
+                maxOverCutDB,
+                outcome.report.midHighDeltaDB,
+                maxHighBandFilterShift,
+                transientBefore.tailRatioDB,
+                transientAfter.tailRatioDB,
+                transientBefore.edcDecay20dBMs,
+                transientAfter.edcDecay20dBMs,
+                transientBefore.preRingingRatioDB,
+                transientAfter.preRingingRatioDB
+            )
+        )
+
+        #expect(
+            transientAfter.tailRatioDB <= transientBefore.tailRatioDB - 2.0,
+            Comment(rawValue: "Low-frequency tail energy ratio must drop >= 2.0 dB (before=\(transientBefore.tailRatioDB) dB, after=\(transientAfter.tailRatioDB) dB)")
+        )
+        #expect(
+            transientAfter.edcDecay20dBMs < transientBefore.edcDecay20dBMs,
+            Comment(rawValue: "Schroeder EDC T20 must shorten (before=\(transientBefore.edcDecay20dBMs) ms, after=\(transientAfter.edcDecay20dBMs) ms)")
+        )
+        #expect(
+            transientAfter.preRingingRatioDB <= -60.0,
+            Comment(rawValue: "Pre-ringing must remain <= -60 dB (before=\(transientBefore.preRingingRatioDB) dB, after=\(transientAfter.preRingingRatioDB) dB)")
         )
     }
 }

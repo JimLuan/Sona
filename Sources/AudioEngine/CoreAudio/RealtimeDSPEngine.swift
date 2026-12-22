@@ -259,25 +259,18 @@ public final class RealtimeDSPEngine: RealtimeDSPControlling, @unchecked Sendabl
     }
 
     /// Converts a FilterPreset into a C A3FilterBank for a specific hardware sample rate.
+    /// Delegates directly to `PEQSolver.biquadCoefficients(for:sampleRate:)` so real-time CoreAudio DSP
+    /// is 100% bit-identical to the offline solver/simulator across both `.peaking` and `.lowShelf` sections.
     public static func buildFilterBank(from preset: FilterPreset, sampleRate: Double) -> A3FilterBank {
         var bank = A3FilterBank()
         let count = min(preset.sections.count, Int(A3_DSP_MAX_STAGES))
         bank.stageCount = UInt32(count)
         bank.makeupGainLinear = preset.makeupGainLinear
 
-        let coeffs: [A3BiquadCoeffs] = preset.sections.prefix(count).map { sec in
-            computePeakingBiquad(
-                frequencyHz: sec.frequencyHz,
-                gainDB: min(0.0, sec.gainDB),
-                q: sec.q,
-                sampleRate: sampleRate
-            )
-        }
-
         withUnsafeMutablePointer(to: &bank.stages) { tuplePtr in
             tuplePtr.withMemoryRebound(to: A3BiquadCoeffs.self, capacity: Int(A3_DSP_MAX_STAGES)) { arr in
                 for i in 0..<count {
-                    arr[i] = coeffs[i]
+                    arr[i] = PEQSolver.biquadCoefficients(for: preset.sections[i], sampleRate: sampleRate)
                 }
             }
         }

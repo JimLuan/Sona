@@ -1,12 +1,19 @@
 import CRealtimeDSP
 import Foundation
 
-/// Minimum-phase RBJ peaking EQ math, Natural Tilt target curve construction,
-/// and cut-only 20-300 Hz parametric EQ solver across gentle/standard/strong presets.
+/// Minimum-phase RBJ biquad math (Peaking EQ & Low-Shelf), Harman/B&K in-room target curve construction,
+/// and two-stage (automatic boundary low-shelf + narrowband cut-only PEQ) 20-300 Hz solver across gentle/standard/strong presets.
 public enum PEQSolver {
     public static let minFilterHz: Double = 25.0
     public static let maxFilterHz: Double = 300.0
     public static let minQ: Double = 2.0
+    public static let lowShelfMinQ: Double = 0.55
+    public static let lowShelfMaxQ: Double = 0.85
+    public static let lowShelfDefaultQ: Double = 0.7071067811865476
+    public static let lowShelfMinHz: Double = 130.0
+    public static let lowShelfMaxHz: Double = 240.0
+    public static let boundaryShelfTriggerDB: Double = 3.0
+    public static let boundaryEvalMaxHz: Double = 220.0
     public static let harmanTarget100HzBoostDB: Double = 3.5
     public static let harmanTarget300HzOffsetDB: Double = 0.5
     public static let harmanHighBandSlopeDBPerOctave: Double = -0.5
@@ -17,9 +24,9 @@ public enum PEQSolver {
     public static let overCutPenaltyWeight: Double = 3.0
     public static let maxHighBandDeviationDB: Double = 0.5
 
-    // MARK: - RBJ Peaking EQ Biquad Math
+    // MARK: - RBJ Minimum-Phase Biquad Math (Peaking & Low-Shelf)
 
-    /// Double-precision RBJ minimum-phase peaking EQ coefficients normalized by a0.
+    /// Double-precision RBJ minimum-phase biquad coefficients normalized by a0 (strictly cut-only: gainDB <= 0).
     public static func biquadCoefficients(
         for section: BiquadSection,
         sampleRate: Double
@@ -36,14 +43,34 @@ public enum PEQSolver {
         let a = pow(10.0, gainDB / 40.0)
         let w0 = 2.0 * .pi * f0 / sr
         let cosW0 = cos(w0)
-        let alpha = sin(w0) / (2.0 * q)
+        let sinW0 = sin(w0)
+        let alpha = sinW0 / (2.0 * q)
 
-        let b0 = 1.0 + alpha * a
-        let b1 = -2.0 * cosW0
-        let b2 = 1.0 - alpha * a
-        let a0 = 1.0 + alpha / a
-        let a1 = -2.0 * cosW0
-        let a2 = 1.0 - alpha / a
+        let b0: Double
+        let b1: Double
+        let b2: Double
+        let a0: Double
+        let a1: Double
+        let a2: Double
+
+        switch section.type {
+        case .peaking:
+            b0 = 1.0 + alpha * a
+            b1 = -2.0 * cosW0
+            b2 = 1.0 - alpha * a
+            a0 = 1.0 + alpha / a
+            a1 = -2.0 * cosW0
+            a2 = 1.0 - alpha / a
+
+        case .lowShelf:
+            let twoSqrtAAlpha = 2.0 * sqrt(a) * alpha
+            b0 = a * ((a + 1.0) - (a - 1.0) * cosW0 + twoSqrtAAlpha)
+            b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cosW0)
+            b2 = a * ((a + 1.0) - (a - 1.0) * cosW0 - twoSqrtAAlpha)
+            a0 = (a + 1.0) + (a - 1.0) * cosW0 + twoSqrtAAlpha
+            a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cosW0)
+            a2 = (a + 1.0) + (a - 1.0) * cosW0 - twoSqrtAAlpha
+        }
 
         let invA0 = 1.0 / a0
         return A3BiquadCoeffs(
@@ -168,8 +195,27 @@ public enum PEQSolver {
         guard freqs.count == mags.count, !freqs.isEmpty else { return minFilterHz }
 
         let lRef = midbandReferenceDB(from: response)
-        let dropThreshold = lRef + lfCutoffDropThresholdDB // lRef - 10.0 dB
-        let f3Threshold = lRef - 3.0
+        // Account for quarter/eighth-space broadband boundary plateau (90-200 Hz 25th percentile)
+        // so +10~15 dB wall/desk boundary lift does not mask the speaker physical F3 roll-off knee.
+        var bassPlateauSamples: [Double] = []
+        for i in 0..<freqs.count {
+            let f = freqs[i]
+            let m = mags[i]
+            if f >= 90.0 && f <= 200.0 && m.isFinite {
+                bassPlateauSamples.append(m)
+            }
+        }
+        let effectiveBassRef: Double
+        if bassPlateauSamples.count >= 4 {
+            bassPlateauSamples.sort()
+            let p25 = bassPlateauSamples[Int(Double(bassPlateauSamples.count - 1) * 0.25)]
+            // Only lift F3 reference when broadband bass plateau exceeds midband + boundaryShelfTriggerDB
+            effectiveBassRef = (p25 - lRef >= boundaryShelfTriggerDB) ? p25 : lRef
+        } else {
+            effectiveBassRef = lRef
+        }
+        let dropThreshold = effectiveBassRef + lfCutoffDropThresholdDB // -10.0 dB below passband
+        let f3Threshold = effectiveBassRef - 3.0
 
         var lowPoints: [(f: Double, db: Double)] = []
         for i in 0..<freqs.count {
@@ -276,9 +322,118 @@ public enum PEQSolver {
         )
     }
 
-    // MARK: - Cut-Only PEQ Solver
+    // MARK: - Two-Stage Cut-Only Solver (Automatic Boundary Low-Shelf + Narrowband PEQ)
 
-    /// Solves cut-only 20-300 Hz PEQ sections for the requested intensity preset.
+    /// Evaluates broadband low-frequency boundary loading excess (30th percentile over [max(minFilterHz, lfCutoffHz), 220 Hz]).
+    /// Returns a 1-stage minimum-phase `.lowShelf` section when broadband lift >= `boundaryShelfTriggerDB` (3.0 dB),
+    /// and `nil` for open/normal rooms or isolated narrowband modes.
+    public static func detectBoundaryLowShelf(
+        response: FrequencyResponseCurve,
+        target: FrequencyResponseCurve,
+        lfCutoffHz: Double,
+        evalGrid: [Double],
+        respGrid: [Double],
+        targetGrid: [Double],
+        intensity: CalibrationIntensity,
+        sampleRate: Double = 48_000.0
+    ) -> BiquadSection? {
+        let bandMinHz = max(minFilterHz, lfCutoffHz)
+        guard bandMinHz < boundaryEvalMaxHz - 20.0 else { return nil }
+
+        let shelfEvalGrid = Deconvolver.canonicalFrequencyGrid(
+            count: 64,
+            minHz: bandMinHz,
+            maxHz: boundaryEvalMaxHz
+        )
+        var excesses = shelfEvalGrid.map { f -> Double in
+            (response.magnitudeDB(at: f) ?? 0.0) - (target.magnitudeDB(at: f) ?? 0.0)
+        }.filter(\.isFinite)
+        guard excesses.count >= 8 else { return nil }
+
+        excesses.sort()
+        let p30Index = Int(Double(excesses.count - 1) * 0.30)
+        let baselineExcess = excesses[p30Index]
+        guard baselineExcess >= boundaryShelfTriggerDB else { return nil }
+
+        let maxShelfCut = max(intensity.maxLowShelfCutDB, intensity.maxCombinedCutDB)
+        guard maxShelfCut <= -1.5 else { return nil }
+
+        func shelfCost(for candidate: BiquadSection?) -> Double {
+            var cost = 0.0
+            for i in 0..<evalGrid.count {
+                let filterDB = candidate.map { magnitudeDB(of: $0, at: evalGrid[i], sampleRate: sampleRate) } ?? 0.0
+                let hPred = respGrid[i] + filterDB
+                let underCut = max(0.0, hPred - targetGrid[i])
+                let preExistingDip = max(0.0, targetGrid[i] - respGrid[i])
+                let currentDip = max(0.0, targetGrid[i] - hPred)
+                let overCut = max(0.0, currentDip - preExistingDip)
+                cost += underCut * underCut + 12.0 * overCut * overCut
+                if overCut > 1.0 {
+                    let ex = overCut - 1.0
+                    cost += 60.0 * ex * ex
+                }
+            }
+            if let cand = candidate {
+                for fCheck in [400.0, 500.0, 800.0] {
+                    let shift = abs(magnitudeDB(of: cand, at: fCheck, sampleRate: sampleRate))
+                    if shift > 0.42 {
+                        let ex = shift - 0.42
+                        cost += 240.0 * ex * ex
+                    }
+                }
+            }
+            return cost
+        }
+
+        let noShelfCost = shelfCost(for: nil)
+        var bestCost = noShelfCost
+        var bestSection: BiquadSection?
+
+        let fcCandidates: [Double] = [130.0, 145.0, 160.0, 175.0, 190.0, 205.0, 220.0, 240.0]
+        let qCandidates: [Double] = [0.62, lowShelfDefaultQ, 0.80]
+        let deepestGain = max(maxShelfCut, -(baselineExcess + 3.0))
+
+        var gainCandidates: [Double] = []
+        var g = deepestGain
+        while g <= -2.0 + 1e-6 {
+            gainCandidates.append(g)
+            g += 1.0
+        }
+        let targetBaselineGain = min(-2.0, max(maxShelfCut, -baselineExcess))
+        gainCandidates.append(targetBaselineGain)
+        if !gainCandidates.contains(where: { abs($0 - maxShelfCut) < 0.05 }) {
+            gainCandidates.append(maxShelfCut)
+        }
+
+        for fc in fcCandidates {
+            for q in qCandidates {
+                for gainDB in gainCandidates {
+                    let cand = BiquadSection(
+                        type: .lowShelf,
+                        frequencyHz: fc,
+                        gainDB: gainDB,
+                        q: q
+                    )
+                    // Keep 400 Hz shift strictly controlled with headroom for Stage 2 peaking filters
+                    let shift400 = abs(magnitudeDB(of: cand, at: 400.0, sampleRate: sampleRate))
+                    if shift400 > maxHighBandDeviationDB { continue }
+                    let c = shelfCost(for: cand)
+                    if c < bestCost {
+                        bestCost = c
+                        bestSection = cand
+                    }
+                }
+            }
+        }
+
+        guard let chosen = bestSection, chosen.gainDB <= -1.5, bestCost < noShelfCost * 0.95 else {
+            return nil
+        }
+        return chosen
+    }
+
+    /// Solves two-stage cut-only 20-300 Hz sections (optional automatic boundary low-shelf + narrowband PEQ)
+    /// for the requested intensity preset.
     public static func solve(
         response: FrequencyResponseCurve,
         intensity: CalibrationIntensity,
@@ -292,12 +447,29 @@ public enum PEQSolver {
         let targetGrid = grid.map { target.magnitudeDB(at: $0) ?? 0.0 }
 
         var sections: [BiquadSection] = []
-        let maxStages = intensity.maxStages
-        let maxCut = max(intensity.maxCutDB, intensity.maxCombinedCutDB) // negative
+        let stageBudget = min(intensity.maxStages, A3Constants.maxFilterStages)
+        let maxPeakingCut = max(intensity.maxCutDB, intensity.maxCombinedCutDB) // negative
         let maxQ = intensity.maxQ
         let trigger = intensity.triggerThresholdDB
 
-        for _ in 0..<maxStages {
+        // Stage 1: Automatic Boundary Low-Shelf (only when broadband low-frequency lift >= 3.0 dB)
+        if stageBudget > 0,
+           let boundaryShelf = detectBoundaryLowShelf(
+               response: response,
+               target: target,
+               lfCutoffHz: lfCutoffHz,
+               evalGrid: grid,
+               respGrid: respGrid,
+               targetGrid: targetGrid,
+               intensity: intensity,
+               sampleRate: sampleRate
+           ) {
+            sections.append(boundaryShelf)
+        }
+
+        // Stage 2: Narrowband minimum-phase cut-only peaking PEQ on the residual curve
+        let remainingPeakingStages = max(0, stageBudget - sections.count)
+        for _ in 0..<remainingPeakingStages {
             let pred = predictedCurve(respGrid: respGrid, grid: grid, sections: sections, sampleRate: sampleRate)
             var bestIdx = -1
             var bestExcess = trigger
@@ -317,8 +489,8 @@ public enum PEQSolver {
                 peakIndex: bestIdx,
                 maxQ: maxQ
             )
-            let initGain = max(maxCut, -bestExcess)
-            sections.append(BiquadSection(frequencyHz: peakFreq, gainDB: initGain, q: initQ))
+            let initGain = max(maxPeakingCut, -bestExcess)
+            sections.append(BiquadSection(type: .peaking, frequencyHz: peakFreq, gainDB: initGain, q: initQ))
 
             coordinateDescent(
                 sections: &sections,
@@ -356,7 +528,12 @@ public enum PEQSolver {
         )
         enforceHighBandIsolation(sections: &sections, intensity: intensity, sampleRate: sampleRate)
         enforceCombinedCutCap(sections: &sections, intensity: intensity, sampleRate: sampleRate)
-        sections.sort { $0.frequencyHz < $1.frequencyHz }
+        sections.sort { lhs, rhs in
+            if lhs.type != rhs.type {
+                return lhs.type == .lowShelf
+            }
+            return lhs.frequencyHz < rhs.frequencyHz
+        }
 
         let makeupDB = LoudnessMatcher.computeMakeupGainDB(sections: sections, sampleRate: sampleRate)
         let preset = FilterPreset(intensity: intensity, sections: sections, makeupGainDB: makeupDB)
@@ -459,8 +636,10 @@ public enum PEQSolver {
         let fSteps: [Double] = [0.95, 1.05, 0.98, 1.02]
         let gSteps: [Double] = [-1.5, 1.5, -0.5, 0.5]
         let qSteps: [Double] = [0.80, 1.25, 0.90, 1.12]
+        let shelfQSteps: [Double] = [0.92, 1.08, 0.96, 1.04]
 
-        let stageCap = max(intensity.maxCutDB, intensity.maxCombinedCutDB)
+        let peakingCap = max(intensity.maxCutDB, intensity.maxCombinedCutDB)
+        let shelfCap = max(intensity.maxLowShelfCutDB, intensity.maxCombinedCutDB)
         var bestCost = objective(
             sections: sections,
             respGrid: respGrid,
@@ -472,24 +651,32 @@ public enum PEQSolver {
 
         for _ in 0..<iterations {
             for idx in 0..<sections.count {
+                let sectionType = sections[idx].type
+                let fLow = (sectionType == .lowShelf) ? lowShelfMinHz : minHz
+                let fHigh = (sectionType == .lowShelf) ? lowShelfMaxHz : maxFilterHz
+                let gCap = (sectionType == .lowShelf) ? shelfCap : peakingCap
+                let qLow = (sectionType == .lowShelf) ? lowShelfMinQ : minQ
+                let qHigh = (sectionType == .lowShelf) ? lowShelfMaxQ : intensity.maxQ
+                let activeQSteps = (sectionType == .lowShelf) ? shelfQSteps : qSteps
+
                 for mult in fSteps {
                     let cur = sections[idx]
-                    let candF = min(maxFilterHz, max(minHz, cur.frequencyHz * mult))
-                    sections[idx] = BiquadSection(id: cur.id, frequencyHz: candF, gainDB: cur.gainDB, q: cur.q)
+                    let candF = min(fHigh, max(fLow, cur.frequencyHz * mult))
+                    sections[idx] = BiquadSection(id: cur.id, type: cur.type, frequencyHz: candF, gainDB: cur.gainDB, q: cur.q)
                     let c = objective(sections: sections, respGrid: respGrid, targetGrid: targetGrid, grid: grid, intensity: intensity, sampleRate: sampleRate)
                     if c < bestCost { bestCost = c } else { sections[idx] = cur }
                 }
                 for deltaG in gSteps {
                     let cur = sections[idx]
-                    let candG = min(0.0, max(stageCap, cur.gainDB + deltaG))
-                    sections[idx] = BiquadSection(id: cur.id, frequencyHz: cur.frequencyHz, gainDB: candG, q: cur.q)
+                    let candG = min(0.0, max(gCap, cur.gainDB + deltaG))
+                    sections[idx] = BiquadSection(id: cur.id, type: cur.type, frequencyHz: cur.frequencyHz, gainDB: candG, q: cur.q)
                     let c = objective(sections: sections, respGrid: respGrid, targetGrid: targetGrid, grid: grid, intensity: intensity, sampleRate: sampleRate)
                     if c < bestCost { bestCost = c } else { sections[idx] = cur }
                 }
-                for multQ in qSteps {
+                for multQ in activeQSteps {
                     let cur = sections[idx]
-                    let candQ = min(intensity.maxQ, max(minQ, cur.q * multQ))
-                    sections[idx] = BiquadSection(id: cur.id, frequencyHz: cur.frequencyHz, gainDB: cur.gainDB, q: candQ)
+                    let candQ = min(qHigh, max(qLow, cur.q * multQ))
+                    sections[idx] = BiquadSection(id: cur.id, type: cur.type, frequencyHz: cur.frequencyHz, gainDB: cur.gainDB, q: candQ)
                     let c = objective(sections: sections, respGrid: respGrid, targetGrid: targetGrid, grid: grid, intensity: intensity, sampleRate: sampleRate)
                     if c < bestCost { bestCost = c } else { sections[idx] = cur }
                 }
@@ -501,29 +688,38 @@ public enum PEQSolver {
         _ sections: [BiquadSection],
         intensity: CalibrationIntensity
     ) -> [BiquadSection] {
-        var sorted = sections.filter { $0.gainDB <= -0.3 }.sorted { $0.frequencyHz < $1.frequencyHz }
-        var merged: [BiquadSection] = []
+        let stageBudget = min(intensity.maxStages, A3Constants.maxFilterStages)
+        let shelves = Array(
+            sections
+                .filter { $0.type == .lowShelf && $0.gainDB <= -0.3 }
+                .prefix(1)
+        )
+        let sortedPeakings = sections
+            .filter { $0.type == .peaking && $0.gainDB <= -0.3 }
+            .sorted { $0.frequencyHz < $1.frequencyHz }
+        var mergedPeakings: [BiquadSection] = []
         let minOctaveGap = 1.0 / 6.0
 
-        for s in sorted {
-            if let last = merged.last, abs(log2(s.frequencyHz / last.frequencyHz)) < minOctaveGap {
+        for s in sortedPeakings {
+            if let last = mergedPeakings.last, abs(log2(s.frequencyHz / last.frequencyHz)) < minOctaveGap {
                 let w1 = abs(last.gainDB)
                 let w2 = abs(s.gainDB)
                 let wSum = max(w1 + w2, 1e-6)
                 let newF = exp((w1 * log(last.frequencyHz) + w2 * log(s.frequencyHz)) / wSum)
                 let newG = max(intensity.maxCutDB, last.gainDB + s.gainDB * 0.7)
                 let newQ = min(intensity.maxQ, max(minQ, min(last.q, s.q)))
-                merged[merged.count - 1] = BiquadSection(frequencyHz: newF, gainDB: newG, q: newQ)
+                mergedPeakings[mergedPeakings.count - 1] = BiquadSection(type: .peaking, frequencyHz: newF, gainDB: newG, q: newQ)
             } else {
-                merged.append(s)
+                mergedPeakings.append(s)
             }
         }
-        sorted = merged
-        return Array(sorted.prefix(intensity.maxStages))
+
+        let peakingBudget = max(0, stageBudget - shelves.count)
+        return shelves + Array(mergedPeakings.prefix(peakingBudget))
     }
 
-    /// Enforces `q >= minQ` and hard-caps combined cascaded attenuation across 25–300 Hz
-    /// to `intensity.maxCombinedCutDB` (-8.0 / -12.5 / -16.0 dB).
+    /// Enforces type-specific Q and per-stage gain bounds, and hard-caps combined cascaded attenuation across 25–300 Hz
+    /// to `intensity.maxCombinedCutDB` (-12.0 / -22.0 / -26.0 dB).
     public static func enforceCombinedCutCap(
         sections: inout [BiquadSection],
         intensity: CalibrationIntensity,
@@ -531,13 +727,22 @@ public enum PEQSolver {
     ) {
         guard !sections.isEmpty else { return }
         let capDB = intensity.maxCombinedCutDB
-        let stageMinGain = max(intensity.maxCutDB, capDB)
+        let peakingMinGain = max(intensity.maxCutDB, capDB)
+        let shelfMinGain = max(intensity.maxLowShelfCutDB, capDB)
 
         for i in sections.indices {
             let s = sections[i]
-            let clampedQ = min(intensity.maxQ, max(minQ, s.q))
-            let clampedG = min(0.0, max(stageMinGain, s.gainDB))
-            sections[i] = BiquadSection(id: s.id, frequencyHz: s.frequencyHz, gainDB: clampedG, q: clampedQ)
+            let clampedQ: Double
+            let clampedG: Double
+            switch s.type {
+            case .lowShelf:
+                clampedQ = min(lowShelfMaxQ, max(lowShelfMinQ, s.q))
+                clampedG = min(0.0, max(shelfMinGain, s.gainDB))
+            case .peaking:
+                clampedQ = min(intensity.maxQ, max(minQ, s.q))
+                clampedG = min(0.0, max(peakingMinGain, s.gainDB))
+            }
+            sections[i] = BiquadSection(id: s.id, type: s.type, frequencyHz: s.frequencyHz, gainDB: clampedG, q: clampedQ)
         }
 
         var checkFreqs = Deconvolver.canonicalFrequencyGrid(count: 256, minHz: minFilterHz, maxHz: maxFilterHz)
@@ -571,7 +776,7 @@ public enum PEQSolver {
                 let pullBack = excess * share * 1.05
                 let s = sections[i]
                 let newGain = min(0.0, s.gainDB + pullBack)
-                sections[i] = BiquadSection(id: s.id, frequencyHz: s.frequencyHz, gainDB: newGain, q: s.q)
+                sections[i] = BiquadSection(id: s.id, type: s.type, frequencyHz: s.frequencyHz, gainDB: newGain, q: s.q)
             }
         }
     }
@@ -583,26 +788,49 @@ public enum PEQSolver {
         sampleRate: Double
     ) {
         let checkFreqs = [400.0, 500.0, 750.0, 1_000.0, 2_000.0]
-        for _ in 0..<8 {
-            let maxShift = checkFreqs.map {
-                abs(combinedMagnitudeDB(of: sections, at: $0, sampleRate: sampleRate))
-            }.max() ?? 0.0
+        for _ in 0..<16 {
+            var worstFreq = 400.0
+            var maxShift = 0.0
+            for f in checkFreqs {
+                let shift = abs(combinedMagnitudeDB(of: sections, at: f, sampleRate: sampleRate))
+                if shift > maxShift {
+                    maxShift = shift
+                    worstFreq = f
+                }
+            }
             if maxShift <= maxHighBandDeviationDB { break }
-            // Tighten Q or slightly pull back the highest-frequency section
-            if let idx = sections.indices.max(by: { sections[$0].frequencyHz < sections[$1].frequencyHz }) {
-                let s = sections[idx]
+
+            // Adjust the section contributing the most magnitude shift at worstFreq
+            guard let idx = sections.indices.max(by: {
+                abs(magnitudeDB(of: sections[$0], at: worstFreq, sampleRate: sampleRate))
+                    < abs(magnitudeDB(of: sections[$1], at: worstFreq, sampleRate: sampleRate))
+            }) else { break }
+
+            let s = sections[idx]
+            switch s.type {
+            case .peaking:
                 if s.q < intensity.maxQ * 0.95 {
                     let nextQ = min(intensity.maxQ, s.q * 1.25)
-                    sections[idx] = BiquadSection(id: s.id, frequencyHz: s.frequencyHz, gainDB: s.gainDB, q: nextQ)
+                    sections[idx] = BiquadSection(id: s.id, type: .peaking, frequencyHz: s.frequencyHz, gainDB: s.gainDB, q: nextQ)
                 } else {
-                    sections[idx] = BiquadSection(id: s.id, frequencyHz: s.frequencyHz, gainDB: s.gainDB * 0.85, q: s.q)
+                    sections[idx] = BiquadSection(id: s.id, type: .peaking, frequencyHz: s.frequencyHz, gainDB: s.gainDB * 0.85, q: s.q)
+                }
+            case .lowShelf:
+                if s.frequencyHz > lowShelfMinHz + 2.0 {
+                    let nextF = max(lowShelfMinHz, s.frequencyHz * 0.92)
+                    sections[idx] = BiquadSection(id: s.id, type: .lowShelf, frequencyHz: nextF, gainDB: s.gainDB, q: s.q)
+                } else if s.q < lowShelfMaxQ * 0.96 {
+                    let nextQ = min(lowShelfMaxQ, s.q * 1.08)
+                    sections[idx] = BiquadSection(id: s.id, type: .lowShelf, frequencyHz: s.frequencyHz, gainDB: s.gainDB, q: nextQ)
+                } else {
+                    sections[idx] = BiquadSection(id: s.id, type: .lowShelf, frequencyHz: s.frequencyHz, gainDB: s.gainDB * 0.90, q: s.q)
                 }
             }
         }
     }
 
     /// Prevents wide filter skirts from cutting normal bass below the Harman target curve (> maxOverCutDB).
-    /// Tightens Q first (surgical mode focus) before gently pulling back gain if Q is already at maxQ.
+    /// Respects `.lowShelf` vs `.peaking` Q bounds while protecting the target curve.
     public static func enforceOverCutGuard(
         sections: inout [BiquadSection],
         response: FrequencyResponseCurve,
@@ -616,7 +844,7 @@ public enum PEQSolver {
         let respGrid = evalGrid.map { response.magnitudeDB(at: $0) ?? 0.0 }
         let targetGrid = evalGrid.map { target.magnitudeDB(at: $0) ?? 0.0 }
 
-        for _ in 0..<16 {
+        for _ in 0..<20 {
             var worstOverCut = 0.0
             var worstFreq = evalGrid[0]
             for i in 0..<evalGrid.count {
@@ -645,11 +873,24 @@ public enum PEQSolver {
             }
             guard let idx = worstIdx else { break }
             let s = sections[idx]
-            if s.q < intensity.maxQ * 0.96 {
-                let nextQ = min(intensity.maxQ, s.q * 1.15)
-                sections[idx] = BiquadSection(id: s.id, frequencyHz: s.frequencyHz, gainDB: s.gainDB, q: nextQ)
-            } else {
-                sections[idx] = BiquadSection(id: s.id, frequencyHz: s.frequencyHz, gainDB: min(0.0, s.gainDB * 0.94), q: s.q)
+            switch s.type {
+            case .peaking:
+                if s.q < intensity.maxQ * 0.96 {
+                    let nextQ = min(intensity.maxQ, s.q * 1.15)
+                    sections[idx] = BiquadSection(id: s.id, type: .peaking, frequencyHz: s.frequencyHz, gainDB: s.gainDB, q: nextQ)
+                } else {
+                    sections[idx] = BiquadSection(id: s.id, type: .peaking, frequencyHz: s.frequencyHz, gainDB: min(0.0, s.gainDB * 0.94), q: s.q)
+                }
+            case .lowShelf:
+                if worstFreq > s.frequencyHz * 0.85 && s.frequencyHz > lowShelfMinHz + 2.0 {
+                    let nextF = max(lowShelfMinHz, s.frequencyHz * 0.94)
+                    sections[idx] = BiquadSection(id: s.id, type: .lowShelf, frequencyHz: nextF, gainDB: s.gainDB, q: s.q)
+                } else if worstFreq > s.frequencyHz * 0.85 && s.q < lowShelfMaxQ * 0.96 {
+                    let nextQ = min(lowShelfMaxQ, s.q * 1.06)
+                    sections[idx] = BiquadSection(id: s.id, type: .lowShelf, frequencyHz: s.frequencyHz, gainDB: s.gainDB, q: nextQ)
+                } else {
+                    sections[idx] = BiquadSection(id: s.id, type: .lowShelf, frequencyHz: s.frequencyHz, gainDB: min(0.0, s.gainDB * 0.94), q: s.q)
+                }
             }
         }
     }

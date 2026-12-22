@@ -54,27 +54,36 @@ public enum CalibrationIntensity: String, Codable, Sendable, CaseIterable, Equat
 
     public var maxStages: Int {
         switch self {
-        case .gentle: return 4
-        case .standard: return 5
-        case .strong: return 6
+        case .gentle: return 5
+        case .standard: return 6
+        case .strong: return 7
         }
     }
 
-    /// Maximum attenuation per peaking cut filter (negative dB).
+    /// Maximum attenuation per narrowband peaking cut filter (negative dB).
     public var maxCutDB: Double {
         switch self {
         case .gentle: return -6.0
-        case .standard: return -9.0
-        case .strong: return -12.0
+        case .standard: return -11.0
+        case .strong: return -14.0
+        }
+    }
+
+    /// Maximum attenuation for the automatic boundary low-shelf filter (negative dB).
+    public var maxLowShelfCutDB: Double {
+        switch self {
+        case .gentle: return -6.0
+        case .standard: return -12.0
+        case .strong: return -15.0
         }
     }
 
     /// Hard cap on combined cascaded attenuation across 25–300 Hz (negative dB).
     public var maxCombinedCutDB: Double {
         switch self {
-        case .gentle: return -8.0
-        case .standard: return -12.5
-        case .strong: return -16.0
+        case .gentle: return -12.0
+        case .standard: return -22.0
+        case .strong: return -26.0
         }
     }
 
@@ -95,23 +104,49 @@ public enum CalibrationIntensity: String, Codable, Sendable, CaseIterable, Equat
     }
 }
 
-/// Single minimum-phase peaking biquad section (cut-only: gainDB <= 0).
+/// Supported minimum-phase biquad filter topologies.
+public enum BiquadFilterType: String, Codable, Sendable, Equatable, Hashable {
+    case peaking
+    case lowShelf
+}
+
+/// Single minimum-phase biquad section (cut-only: gainDB <= 0).
 public struct BiquadSection: Codable, Sendable, Equatable, Hashable, Identifiable {
     public let id: UUID
+    public let type: BiquadFilterType
     public let frequencyHz: Double
     public let gainDB: Double
     public let q: Double
 
     public init(
         id: UUID = UUID(),
+        type: BiquadFilterType = .peaking,
         frequencyHz: Double,
         gainDB: Double,
         q: Double
     ) {
         self.id = id
+        self.type = type
         self.frequencyHz = frequencyHz
         self.gainDB = gainDB
         self.q = q
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case type
+        case frequencyHz
+        case gainDB
+        case q
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(UUID.self, forKey: .id)
+        self.type = try container.decodeIfPresent(BiquadFilterType.self, forKey: .type) ?? .peaking
+        self.frequencyHz = try container.decode(Double.self, forKey: .frequencyHz)
+        self.gainDB = try container.decode(Double.self, forKey: .gainDB)
+        self.q = try container.decode(Double.self, forKey: .q)
     }
 }
 

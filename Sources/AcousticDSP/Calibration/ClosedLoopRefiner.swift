@@ -293,7 +293,7 @@ public enum ClosedLoopRefiner {
             if !aCenter.isFinite || !alignedBCenter.isFinite || aCenter < deepNullFloorDB || alignedBCenter < deepNullFloorDB {
                 physDelta = 0.0
             } else {
-                physDelta = max(-24.0, min(18.0, alignedBCenter - aCenter))
+                physDelta = max(-30.0, min(18.0, alignedBCenter - aCenter))
             }
 
             let delta: Double
@@ -329,7 +329,27 @@ public enum ClosedLoopRefiner {
         return allVals[allVals.count / 2]
     }
 
-    /// Single damped residual update step (alpha = 0.65), enforcing minQ >= 2.0, combined cut cap, and 400 Hz+ isolation.
+    /// Computes the 30th-percentile residual in the active low-shelf passband below the shelf corner frequency.
+    private static func lowShelfPassbandResidualDB(
+        section: BiquadSection,
+        H_B_est: FrequencyResponseCurve,
+        targetCurve: FrequencyResponseCurve,
+        evalGrid: [Double]
+    ) -> Double {
+        let passbandMaxHz = min(PEQSolver.boundaryEvalMaxHz, max(PEQSolver.minFilterHz + 10.0, section.frequencyHz * 0.90))
+        let passbandFreqs = evalGrid.filter { $0 <= passbandMaxHz }
+        let probeFreqs = passbandFreqs.count >= 4 ? passbandFreqs : [section.frequencyHz]
+        var residuals = probeFreqs.map { f in
+            (H_B_est.magnitudeDB(at: f) ?? 0.0) - (targetCurve.magnitudeDB(at: f) ?? 0.0)
+        }.filter(\.isFinite)
+        guard !residuals.isEmpty else { return 0.0 }
+        residuals.sort()
+        let p30Index = Int(Double(residuals.count - 1) * 0.30)
+        return residuals[p30Index]
+    }
+
+    /// Single damped residual update step (alpha = 0.65), preserving `.lowShelf` vs `.peaking` types,
+    /// enforcing type-specific Q bounds, combined cut cap, over-cut guard, and 400 Hz+ isolation.
     public static func refineSectionsOnce(
         sections: [BiquadSection],
         H_B_est: FrequencyResponseCurve,
@@ -338,29 +358,53 @@ public enum ClosedLoopRefiner {
         evalGrid: [Double],
         sampleRate: Double = 48_000.0
     ) -> [BiquadSection] {
-        let stageMinGain = max(intensity.maxCutDB, intensity.maxCombinedCutDB)
+        let peakingMinGain = max(intensity.maxCutDB, intensity.maxCombinedCutDB)
+        let shelfMinGain = max(intensity.maxLowShelfCutDB, intensity.maxCombinedCutDB)
+        let stageBudget = min(intensity.maxStages, A3Constants.maxFilterStages)
+
         var updated = sections.map { s -> BiquadSection in
-            let hb = H_B_est.magnitudeDB(at: s.frequencyHz) ?? 0.0
-            let t = targetCurve.magnitudeDB(at: s.frequencyHz) ?? 0.0
-            let residual = hb - t
-            var newGain = s.gainDB
-            if residual > 1.0 {
-                // Under-cut: deepen attenuation with damping
-                newGain = max(stageMinGain, s.gainDB - dampingAlpha * residual)
-            } else if residual < -1.0 {
-                // Over-cut: pull back toward 0 dB with damping
-                newGain = min(0.0, s.gainDB - dampingAlpha * residual)
+            switch s.type {
+            case .lowShelf:
+                let residual = lowShelfPassbandResidualDB(
+                    section: s,
+                    H_B_est: H_B_est,
+                    targetCurve: targetCurve,
+                    evalGrid: evalGrid
+                )
+                var newGain = s.gainDB
+                if residual > 1.0 {
+                    newGain = max(shelfMinGain, s.gainDB - dampingAlpha * 0.7 * residual)
+                } else if residual < -1.0 {
+                    newGain = min(0.0, s.gainDB - dampingAlpha * 0.7 * residual)
+                }
+                let clampedQ = min(PEQSolver.lowShelfMaxQ, max(PEQSolver.lowShelfMinQ, s.q))
+                return BiquadSection(id: s.id, type: .lowShelf, frequencyHz: s.frequencyHz, gainDB: newGain, q: clampedQ)
+
+            case .peaking:
+                let hb = H_B_est.magnitudeDB(at: s.frequencyHz) ?? 0.0
+                let t = targetCurve.magnitudeDB(at: s.frequencyHz) ?? 0.0
+                let residual = hb - t
+                var newGain = s.gainDB
+                if residual > 1.0 {
+                    // Under-cut: deepen attenuation with damping
+                    newGain = max(peakingMinGain, s.gainDB - dampingAlpha * residual)
+                } else if residual < -1.0 {
+                    // Over-cut: pull back toward 0 dB with damping
+                    newGain = min(0.0, s.gainDB - dampingAlpha * residual)
+                }
+                let clampedQ = min(intensity.maxQ, max(PEQSolver.minQ, s.q))
+                return BiquadSection(id: s.id, type: .peaking, frequencyHz: s.frequencyHz, gainDB: newGain, q: clampedQ)
             }
-            let clampedQ = min(intensity.maxQ, max(PEQSolver.minQ, s.q))
-            return BiquadSection(id: s.id, frequencyHz: s.frequencyHz, gainDB: newGain, q: clampedQ)
         }
 
         // Uncovered secondary peak > +2.5 dB when stage budget allows
-        if updated.count < intensity.maxStages {
+        if updated.count < stageBudget {
             var bestFreq: Double?
             var bestResidual = 2.5
             for f in evalGrid {
-                let isCovered = updated.contains { abs(log2(f / $0.frequencyHz)) < (1.0 / 6.0) }
+                let isCovered = updated.contains { sec in
+                    sec.type == .peaking && abs(log2(f / sec.frequencyHz)) < (1.0 / 6.0)
+                }
                 if isCovered { continue }
                 let r = (H_B_est.magnitudeDB(at: f) ?? 0.0) - (targetCurve.magnitudeDB(at: f) ?? 0.0)
                 if r > bestResidual {
@@ -369,10 +413,15 @@ public enum ClosedLoopRefiner {
                 }
             }
             if let fNew = bestFreq {
-                let gNew = max(stageMinGain, -dampingAlpha * bestResidual)
+                let gNew = max(peakingMinGain, -dampingAlpha * bestResidual)
                 let qNew = min(intensity.maxQ, max(PEQSolver.minQ, 4.0))
-                updated.append(BiquadSection(frequencyHz: fNew, gainDB: gNew, q: qNew))
-                updated.sort { $0.frequencyHz < $1.frequencyHz }
+                updated.append(BiquadSection(type: .peaking, frequencyHz: fNew, gainDB: gNew, q: qNew))
+                updated.sort { lhs, rhs in
+                    if lhs.type != rhs.type {
+                        return lhs.type == .lowShelf
+                    }
+                    return lhs.frequencyHz < rhs.frequencyHz
+                }
             }
         }
         PEQSolver.enforceCombinedCutCap(sections: &updated, intensity: intensity, sampleRate: sampleRate)
@@ -409,8 +458,19 @@ public enum ClosedLoopRefiner {
             if r > maxAllowedPositive { return false }
         }
         for s in sections {
-            let r = (H_B_est.magnitudeDB(at: s.frequencyHz) ?? 0.0)
-                - (targetCurve.magnitudeDB(at: s.frequencyHz) ?? 0.0)
+            let r: Double
+            switch s.type {
+            case .lowShelf:
+                r = lowShelfPassbandResidualDB(
+                    section: s,
+                    H_B_est: H_B_est,
+                    targetCurve: targetCurve,
+                    evalGrid: evalGrid
+                )
+            case .peaking:
+                r = (H_B_est.magnitudeDB(at: s.frequencyHz) ?? 0.0)
+                    - (targetCurve.magnitudeDB(at: s.frequencyHz) ?? 0.0)
+            }
             if r < -2.0 { return false }
         }
         return true
@@ -423,13 +483,21 @@ public enum ClosedLoopRefiner {
         evalGrid: [Double],
         sampleRate: Double
     ) -> (frequencyHz: Double, predictedCutDB: Double) {
-        if let deepest = sections.min(by: { $0.gainDB < $1.gainDB }) {
-            let cut = PEQSolver.combinedMagnitudeDB(
-                of: sections,
-                at: deepest.frequencyHz,
-                sampleRate: sampleRate
-            )
-            return (deepest.frequencyHz, cut)
+        if !sections.isEmpty {
+            var probeFreqs = evalGrid
+            for s in sections where s.type == .peaking {
+                probeFreqs.append(s.frequencyHz)
+            }
+            var bestFreq = sections[0].frequencyHz
+            var deepestCut = 0.0
+            for f in probeFreqs {
+                let cut = PEQSolver.combinedMagnitudeDB(of: sections, at: f, sampleRate: sampleRate)
+                if cut < deepestCut {
+                    deepestCut = cut
+                    bestFreq = f
+                }
+            }
+            return (bestFreq, deepestCut)
         }
         var bestFreq = 80.0
         var bestExcess = -Double.greatestFiniteMagnitude

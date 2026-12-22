@@ -109,16 +109,22 @@ struct ContractSmokeTests {
         #expect(A3Constants.levelCheckTargetDBFS == -18.0)
         #expect(A3Constants.minCoherence20To300Hz == 0.85)
 
-        #expect(CalibrationIntensity.gentle.maxStages == 4)
+        #expect(CalibrationIntensity.gentle.maxStages == 5)
         #expect(CalibrationIntensity.gentle.maxCutDB == -6.0)
+        #expect(CalibrationIntensity.gentle.maxLowShelfCutDB == -6.0)
+        #expect(CalibrationIntensity.gentle.maxCombinedCutDB == -12.0)
         #expect(CalibrationIntensity.gentle.maxQ == 5.0)
 
-        #expect(CalibrationIntensity.standard.maxStages == 5)
-        #expect(CalibrationIntensity.standard.maxCutDB == -9.0)
+        #expect(CalibrationIntensity.standard.maxStages == 6)
+        #expect(CalibrationIntensity.standard.maxCutDB == -11.0)
+        #expect(CalibrationIntensity.standard.maxLowShelfCutDB == -12.0)
+        #expect(CalibrationIntensity.standard.maxCombinedCutDB == -22.0)
         #expect(CalibrationIntensity.standard.maxQ == 7.0)
 
-        #expect(CalibrationIntensity.strong.maxStages == 6)
-        #expect(CalibrationIntensity.strong.maxCutDB == -12.0)
+        #expect(CalibrationIntensity.strong.maxStages == 7)
+        #expect(CalibrationIntensity.strong.maxCutDB == -14.0)
+        #expect(CalibrationIntensity.strong.maxLowShelfCutDB == -15.0)
+        #expect(CalibrationIntensity.strong.maxCombinedCutDB == -26.0)
         #expect(CalibrationIntensity.strong.maxQ == 8.0)
     }
 
