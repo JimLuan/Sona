@@ -254,20 +254,30 @@ struct CoreAudioEngineTests {
         engine.setABMode(calibratedB: false)
         engine.setLoudnessAlign(enabled: false)
 
-        let injected = [Float](repeating: 0.35, count: 64)
-        let tapNoise = [Float](repeating: -0.8, count: 64)
-        var outL = [Float](repeating: 0, count: 64)
-        var outR = [Float](repeating: 0, count: 64)
+        let count = 2048 // 42.7 ms > 20 ms anti-pop ramp
+        let injected = [Float](repeating: 0.35, count: count)
+        let tapNoise = [Float](repeating: -0.8, count: count)
+        var outL = [Float](repeating: 0, count: count)
+        var outR = [Float](repeating: 0, count: count)
 
         engine.startInjection(samples: injected, channels: 1, loop: false)
         #expect(engine.readRawTelemetry().injectActive == 1)
 
         engine.processPlanar(inL: tapNoise, inR: tapNoise, outL: &outL, outR: &outR)
-        for sample in outL {
+        // First sample starts smoothly near 0 (anti-pop ramp); steady-state tail reaches exact 0.35 replacing tapNoise
+        #expect(abs(outL[0]) < 0.01)
+        for sample in outL.suffix(512) {
             #expect(abs(sample - 0.35) < 1e-4)
         }
+        #expect(engine.readRawTelemetry().maxSlewRate < 0.02)
         #expect(engine.readRawTelemetry().injectCompleted == 1)
         #expect(engine.readRawTelemetry().injectActive == 0)
+
+        // Drain 20 ms injection fade-out back to Tap before verifying >2ch passthrough
+        let drainSilence = [Float](repeating: 0, count: 1024)
+        var drainOutL = [Float](repeating: 0, count: 1024)
+        var drainOutR = [Float](repeating: 0, count: 1024)
+        engine.processPlanar(inL: drainSilence, inR: drainSilence, outL: &drainOutL, outR: &drainOutR)
 
         // Verify >2 channel interleaved: channels 2 & 3 pass through unmodified
         let frameCount = 16

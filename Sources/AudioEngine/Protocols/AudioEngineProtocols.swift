@@ -89,6 +89,10 @@ public struct TapHealthSnapshot: Codable, Sendable, Equatable {
     public let publishedGeneration: UInt32
     public let consumedGeneration: UInt32
     public let sampleRate: Double
+    public let maxOutputPeak: Float
+    public let clippedSampleCount: UInt64
+    public let maxSlewRate: Float
+    public let nonFiniteCount: UInt64
 
     public init(
         isRunning: Bool,
@@ -100,7 +104,11 @@ public struct TapHealthSnapshot: Codable, Sendable, Equatable {
         outputPeak: Float,
         publishedGeneration: UInt32,
         consumedGeneration: UInt32,
-        sampleRate: Double
+        sampleRate: Double,
+        maxOutputPeak: Float = 0,
+        clippedSampleCount: UInt64 = 0,
+        maxSlewRate: Float = 0,
+        nonFiniteCount: UInt64 = 0
     ) {
         self.isRunning = isRunning
         self.tccSilenceDetected = tccSilenceDetected
@@ -112,6 +120,10 @@ public struct TapHealthSnapshot: Codable, Sendable, Equatable {
         self.publishedGeneration = publishedGeneration
         self.consumedGeneration = consumedGeneration
         self.sampleRate = sampleRate
+        self.maxOutputPeak = maxOutputPeak
+        self.clippedSampleCount = clippedSampleCount
+        self.maxSlewRate = maxSlewRate
+        self.nonFiniteCount = nonFiniteCount
     }
 }
 

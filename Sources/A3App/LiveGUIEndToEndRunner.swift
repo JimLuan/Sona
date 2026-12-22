@@ -299,16 +299,21 @@ enum LiveGUIEndToEndRunner {
             if let raw = (viewModel.dspController as? RealtimeDSPEngine)?.readRawTelemetry() {
                 tapNonZero = max(tapNonZero, Int(raw.nonZeroBuffers))
                 tapErrors = Int(raw.formatErrorCount)
-                tapPeak = max(tapPeak, raw.outputPeak)
+                tapPeak = max(tapPeak, max(raw.outputPeak, raw.maxOutputPeak))
             }
         }
+        let ac07Raw = (viewModel.dspController as? RealtimeDSPEngine)?.readRawTelemetry()
+        let ac07Clipped = ac07Raw?.clippedSampleCount ?? 0
+        let ac07NonFinite = ac07Raw?.nonFiniteCount ?? 0
+        let ac07MaxSlew = ac07Raw?.maxSlewRate ?? 0
+        let ac07QualityOK = tapPeak > 0.01 && tapPeak <= 0.85 && ac07Clipped == 0 && ac07NonFinite == 0 && ac07MaxSlew <= 0.25
         recordStep(
             name: "AC-07a_play_reference_track_B",
             button: "试听参考曲",
             file: "07_ab_playing_B.png",
             t0: tPlayB,
-            passed: pressedPlay && viewModel.isPlayingReferenceTrack && viewModel.isCalibratedB && tapNonZero > 0 && tapErrors == 0 && tapPeak > 0,
-            detail: "playing=\(viewModel.isPlayingReferenceTrack), isB=\(viewModel.isCalibratedB), tapNonZero=\(tapNonZero), peak=\(String(format: "%.4f", tapPeak)), errors=\(tapErrors)"
+            passed: pressedPlay && viewModel.isPlayingReferenceTrack && viewModel.isCalibratedB && tapNonZero > 0 && tapErrors == 0 && ac07QualityOK,
+            detail: "playing=\(viewModel.isPlayingReferenceTrack), isB=\(viewModel.isCalibratedB), tapNonZero=\(tapNonZero), peak=\(String(format: "%.4f", tapPeak)), clipped=\(ac07Clipped), maxSlew=\(String(format: "%.4f", ac07MaxSlew)), errors=\(tapErrors)"
         )
 
         let tSwitchA = CFAbsoluteTimeGetCurrent()
@@ -493,17 +498,22 @@ enum LiveGUIEndToEndRunner {
             }
             if let raw = (viewModel.dspController as? RealtimeDSPEngine)?.readRawTelemetry() {
                 tapErrors = Int(raw.formatErrorCount)
-                tapPeak = max(tapPeak, raw.outputPeak)
+                tapPeak = max(tapPeak, max(raw.outputPeak, raw.maxOutputPeak))
             }
         }
-        let ac09bOK = pressedCal && returnedActiveB && tapRestarted && pressedRef && afterBuffers > beforeBuffers && tapPeak > 0 && tapErrors == 0
+        let ac09bRaw = (viewModel.dspController as? RealtimeDSPEngine)?.readRawTelemetry()
+        let ac09bClipped = ac09bRaw?.clippedSampleCount ?? 0
+        let ac09bNonFinite = ac09bRaw?.nonFiniteCount ?? 0
+        let ac09bMaxSlew = ac09bRaw?.maxSlewRate ?? 0
+        let ac09bQualityOK = tapPeak > 0.01 && tapPeak <= 0.85 && ac09bClipped == 0 && ac09bNonFinite == 0 && ac09bMaxSlew <= 0.25
+        let ac09bOK = pressedCal && returnedActiveB && tapRestarted && pressedRef && afterBuffers > beforeBuffers && ac09bQualityOK && tapErrors == 0
         recordStep(
             name: "AC-09b_restored_calibrated_B_and_audition",
             button: "已校准 -> 试听参考曲",
             file: "12_restored_calibrated_B.png",
             t0: tReenable,
             passed: ac09bOK,
-            detail: "tapRestarted=\(tapRestarted), buffers=\(beforeBuffers)->\(afterBuffers), peak=\(String(format: "%.4f", tapPeak)), errors=\(tapErrors)"
+            detail: "tapRestarted=\(tapRestarted), buffers=\(beforeBuffers)->\(afterBuffers), peak=\(String(format: "%.4f", tapPeak)), clipped=\(ac09bClipped), maxSlew=\(String(format: "%.4f", ac09bMaxSlew)), errors=\(tapErrors)"
         )
         if viewModel.isPlayingReferenceTrack {
             _ = pressButton(in: window, matchingAny: ["试听参考曲", "pause.fill"])

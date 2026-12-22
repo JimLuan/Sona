@@ -271,4 +271,74 @@ struct CRealtimeDSPTests {
         }
         #expect(outL[2047] > 0.96 && outL[2047] <= 1.0)
     }
+
+    @Test("Injection start/stop ramps prevent step pops and quality telemetry latches peak, clip, slew, and non-finite")
+    func injectionRampAntiPopAndQualityTelemetry() throws {
+        let sr = 48_000.0
+        let ctx = try #require(a3_dsp_create(sr))
+        defer { a3_dsp_destroy(ctx) }
+
+        // Warm up startup ramp with silence
+        let warmup = [Float](repeating: 0, count: 2048)
+        var outL = [Float](repeating: 0, count: 2048)
+        var outR = [Float](repeating: 0, count: 2048)
+        a3_dsp_process_planar(ctx, warmup, warmup, &outL, &outR, 2048)
+        a3_dsp_reset_telemetry(ctx)
+
+        // Start a loud 65 Hz bass track with +3 dB makeup gain in B-mode, then stop mid-waveform
+        let preset = FilterPreset(
+            intensity: .standard,
+            sections: [BiquadSection(frequencyHz: 65.0, gainDB: -6.0, q: 3.0)],
+            makeupGainDB: 3.0
+        )
+        var bank = PEQSolver.makeFilterBank(from: preset, sampleRate: sr, isClosedLoopVerification: false)
+        #expect(a3_dsp_publish_bank(ctx, &bank))
+        a3_dsp_set_ab_mode(ctx, 1)
+        a3_dsp_set_loudness_align(ctx, 1)
+
+        let refTrack = ReferenceTrackSynthesizer.synthesizeAuditionLoop(sampleRate: sr, durationSeconds: 2.0, channels: 2)
+        let block = 512
+        var bOutL = [Float](repeating: 0, count: block)
+        var bOutR = [Float](repeating: 0, count: block)
+        let silent = [Float](repeating: 0, count: block)
+
+        refTrack.withUnsafeBufferPointer { buf in
+            a3_dsp_start_injection(ctx, buf.baseAddress!, UInt64(refTrack.count / 2), 2, 1)
+            for _ in 0..<40 {
+                a3_dsp_process_planar(ctx, silent, silent, &bOutL, &bOutR, UInt32(block))
+            }
+            // Abruptly stop injection mid-stream; 20 ms ramp must smoothly decay without pop
+            a3_dsp_stop_injection(ctx)
+            for _ in 0..<10 {
+                a3_dsp_process_planar(ctx, silent, silent, &bOutL, &bOutR, UInt32(block))
+            }
+        }
+
+        let telClean = a3_dsp_read_telemetry(ctx)
+        #expect(telClean.maxOutputPeak > 0.1)
+        #expect(telClean.maxOutputPeak <= 0.85)
+        #expect(telClean.clippedSampleCount == 0)
+        #expect(telClean.nonFiniteCount == 0)
+        #expect(telClean.maxSlewRate <= 0.10)
+        #expect(telClean.injectActive == 0)
+
+        // Verify clipping counter & maxOutputPeak latch on deliberate overdrive, then clear on reset
+        a3_dsp_reset_telemetry(ctx)
+        var hotBank = A3FilterBank()
+        hotBank.stageCount = 0
+        hotBank.makeupGainLinear = 3.0
+        #expect(a3_dsp_publish_bank(ctx, &hotBank))
+        let hotIn = [Float](repeating: 0.9, count: 2048)
+        a3_dsp_process_planar(ctx, hotIn, hotIn, &outL, &outR, 2048)
+        let telClip = a3_dsp_read_telemetry(ctx)
+        #expect(telClip.maxOutputPeak >= 0.98)
+        #expect(telClip.clippedSampleCount > 0)
+
+        a3_dsp_reset_telemetry(ctx)
+        let telReset = a3_dsp_read_telemetry(ctx)
+        #expect(telReset.maxOutputPeak == 0)
+        #expect(telReset.clippedSampleCount == 0)
+        #expect(telReset.maxSlewRate == 0)
+        #expect(telReset.nonFiniteCount == 0)
+    }
 }

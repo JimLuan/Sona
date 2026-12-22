@@ -462,21 +462,29 @@ public enum RealSelfTestRunner {
             let refDelta = refMicRMS - ambientRMS
 
             // Switch A -> B mid-audition so user hears real DSP transition
+            dsp.resetTelemetry()
             dsp.setABMode(calibratedB: true)
             try await Task.sleep(nanoseconds: 800_000_000)
-            let activeRefTapPeak = dsp.readRawTelemetry().outputPeak
+            let activeRefTapPeak = dsp.readRawTelemetry().maxOutputPeak
             try await Task.sleep(nanoseconds: 800_000_000)
             dsp.stopInjection()
+            try await Task.sleep(nanoseconds: 80_000_000)
 
             let rawTap = dsp.readRawTelemetry()
-            let peakOutputObserved = max(activePinkTapPeak, max(activeRefTapPeak, rawTap.outputPeak))
+            let peakOutputObserved = max(activePinkTapPeak, max(activeRefTapPeak, rawTap.maxOutputPeak))
             await tap.stop()
 
             // Step 5: Real non-snapshot AppViewModel wizard flow verification (bootstrap -> startWizard -> selectMic -> beginEnvironmentCheck)
             fputs("[live-test 5/5] Running real non-snapshot AppViewModel wizard flow...\n", stderr); fflush(stderr)
             let vmResult = await runNonSnapshotWizardFlow()
 
-            let tapHealthy = rawTap.nonZeroBuffers > 0 && rawTap.formatErrorCount == 0 && peakOutputObserved > 0.02
+            let tapHealthy = rawTap.nonZeroBuffers > 0
+                && rawTap.formatErrorCount == 0
+                && peakOutputObserved > 0.02
+                && peakOutputObserved <= 0.85
+                && rawTap.clippedSampleCount == 0
+                && rawTap.nonFiniteCount == 0
+                && rawTap.maxSlewRate <= 0.25
             let couplingOK = max(audibleDelta, refDelta) >= 3.0
 
             let finalStatus: String

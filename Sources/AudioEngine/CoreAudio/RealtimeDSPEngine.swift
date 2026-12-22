@@ -142,12 +142,20 @@ public final class RealtimeDSPEngine: RealtimeDSPControlling, @unchecked Sendabl
             outputPeak: raw.outputPeak,
             publishedGeneration: raw.publishedGeneration,
             consumedGeneration: raw.consumedGeneration,
-            sampleRate: rate
+            sampleRate: rate,
+            maxOutputPeak: raw.maxOutputPeak,
+            clippedSampleCount: raw.clippedSampleCount,
+            maxSlewRate: raw.maxSlewRate,
+            nonFiniteCount: raw.nonFiniteCount
         )
     }
 
     public func readRawTelemetry() -> A3DSPTelemetry {
         a3_dsp_read_telemetry(context)
+    }
+
+    public func resetTelemetry() {
+        a3_dsp_reset_telemetry(context)
     }
 
     public func resetStates() {

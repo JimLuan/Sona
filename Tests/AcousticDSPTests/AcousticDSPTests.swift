@@ -182,21 +182,60 @@ struct AcousticDSPTests {
         #expect(strongCut58 <= gentleCut58)
     }
 
-    @Test("ReferenceTrackSynthesizer generates click-free stereo bass audition loop")
-    func referenceTrackSynthesizerFormatAndLevels() {
-        let track = ReferenceTrackSynthesizer.synthesizeAuditionLoop(
-            sampleRate: 48_000.0,
-            durationSeconds: 4.8,
-            channels: 2
-        )
-        #expect(track.count == Int(4.8 * 48_000.0) * 2)
-        let rmsDB = SignalQualityGate.rmsDBFS(track)
-        let peakDB = SignalQualityGate.peakDBFS(track)
-        #expect(rmsDB > -16.0 && rmsDB < -9.0)
-        #expect(peakDB <= -1.4)
-        // Loop boundaries are faded to near-zero for seamless looping
-        #expect(abs(track[0]) < 1e-4)
-        #expect(abs(track[track.count - 1]) < 1e-4)
+    @Test("ReferenceTrackSynthesizer generates warm, click-free, zero-harshness bass loop at 48 kHz and 192 kHz")
+    func referenceTrackSynthesizerFormatAndLevels() throws {
+        for sr in [48_000.0, 192_000.0] {
+            let track = ReferenceTrackSynthesizer.synthesizeAuditionLoop(
+                sampleRate: sr,
+                durationSeconds: 4.0,
+                channels: 2
+            )
+            let frames = Int((4.0 * sr).rounded())
+            #expect(track.count == frames * 2)
+
+            let rmsDB = SignalQualityGate.rmsDBFS(track)
+            let peakDB = SignalQualityGate.peakDBFS(track)
+            let maxAbs = track.reduce(Float(0)) { max($0, abs($1)) }
+            #expect(rmsDB > -22.5 && rmsDB < -16.0)
+            #expect(peakDB <= -5.9)
+            #expect(maxAbs <= 0.51)
+
+            // Loop boundaries are faded to near-zero for seamless looping
+            #expect(abs(track[0]) < 1e-4)
+            #expect(abs(track[track.count - 1]) < 1e-4)
+
+            // Check sample-to-sample slew rate (left channel) is completely pop-free
+            var maxSlew: Float = 0
+            for i in 1..<frames {
+                maxSlew = max(maxSlew, abs(track[i * 2] - track[(i - 1) * 2]))
+            }
+            #expect(maxSlew < (sr > 100_000 ? 0.03 : 0.08))
+
+            // FFT spectral check on 1.0 s slice: warm bass (40-250 Hz) must dominate 6-16 kHz by >= 30 dB
+            let fftLen = sr > 100_000 ? 65_536 : 16_384
+            var slice = [Float](repeating: 0, count: fftLen)
+            let startFrame = frames / 4
+            for i in 0..<fftLen {
+                let w = 0.5 * (1.0 - cos(2.0 * .pi * Double(i) / Double(fftLen - 1)))
+                slice[i] = track[(startFrame + i) * 2] * Float(w)
+            }
+            let spec = SweepGenerator.realFFT(slice, fftLength: fftLen)
+            let binHz = sr / Double(fftLen)
+            var bassPower = 0.0
+            var highPower = 0.0
+            let half = fftLen / 2
+            for k in 1..<half {
+                let f = Double(k) * binHz
+                let re = Double(spec.real[k]); let im = Double(spec.imag[k]); let p = re * re + im * im
+                if f >= 40.0 && f <= 250.0 {
+                    bassPower += p
+                } else if f >= 6_000.0 && f <= 16_000.0 {
+                    highPower += p
+                }
+            }
+            let highVsBassDB = 10.0 * log10(max(highPower, 1e-20) / max(bassPower, 1e-20))
+            #expect(highVsBassDB < -30.0)
+        }
     }
 
     @Test("PEQSolver enforces Harman target curve, F3 rolloff adaptation, minQ >= 2.0, 3.0x over-cut penalty, and -12/-22/-26 dB combined cut caps")

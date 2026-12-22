@@ -168,7 +168,7 @@ public enum SweepGenerator {
 
         var out = [Float](repeating: 0.0, count: count)
         for i in 0..<count {
-            let scaled = max(-0.95, min(0.95, raw[i] * gain))
+            let scaled = max(-0.75, min(0.75, raw[i] * gain))
             out[i] = Float(scaled)
         }
         return out
@@ -270,13 +270,13 @@ public enum SweepGenerator {
 
     // MARK: - Lightweight FFT Helper
 
-    static func nextPowerOfTwo(_ n: Int) -> Int {
+    public static func nextPowerOfTwo(_ n: Int) -> Int {
         var p = 1
         while p < n { p <<= 1 }
         return max(p, 2)
     }
 
-    static func realFFT(_ signal: [Float], fftLength: Int) -> (real: [Float], imag: [Float]) {
+    public static func realFFT(_ signal: [Float], fftLength: Int) -> (real: [Float], imag: [Float]) {
         let log2n = vDSP_Length(round(log2(Double(fftLength))))
         let half = fftLength / 2
         var padded = [Float](repeating: 0.0, count: fftLength)

@@ -149,6 +149,50 @@ fi
 echo "    exit=$L3_LIVE_EXIT elapsed=${L3_LIVE_ELAPSED}s"
 
 # ------------------------------------------------------------------------
+# (c3) Layer 3e: Audio Ear Real-Hardware Quality Gate & Diagnostic Plot
+# ------------------------------------------------------------------------
+echo ""
+echo ">>> [Layer 3e] Running packaged .app --run-audio-ear-check + audio_ear_diagnostic.png..."
+AUDIO_EAR_DIR="$ROOT_DIR/dist/audio-ear"
+AUDIO_EAR_JSON="$AUDIO_EAR_DIR/audio_ear_report.json"
+AUDIO_EAR_DATA="$AUDIO_EAR_DIR/audio_ear_data.json"
+AUDIO_EAR_RAW="$AUDIO_EAR_DIR/audio_ear_waveform.f32"
+AUDIO_EAR_PNG="$AUDIO_EAR_DIR/audio_ear_diagnostic.png"
+AUDIO_EAR_ERR="$TMP_DIR/layer3e_audio_ear.err"
+AUDIO_EAR_PLOT_LOG="$TMP_DIR/layer3e_audio_ear_plot.log"
+rm -rf "$AUDIO_EAR_DIR"
+mkdir -p "$AUDIO_EAR_DIR"
+L3_EAR_EXIT=1
+L3_EAR_PLOT_EXIT=1
+L3_EAR_ELAPSED="0.000"
+if [[ -x "$APP_BIN" ]]; then
+  T0="$(now_sec)"
+  "$APP_BIN" --run-audio-ear-check --audio-ear-dir "$AUDIO_EAR_DIR" >/dev/null 2>"$AUDIO_EAR_ERR"
+  L3_EAR_EXIT=$?
+  if [[ -f "$AUDIO_EAR_DATA" && -f "$AUDIO_EAR_RAW" ]]; then
+    if python3 -c "import numpy, matplotlib" >/dev/null 2>&1; then
+      python3 "$ROOT_DIR/scripts/generate_audio_ear_diagnostic.py"         --data-json "$AUDIO_EAR_DATA"         --waveform-raw "$AUDIO_EAR_RAW"         --output-png "$AUDIO_EAR_PNG" >"$AUDIO_EAR_PLOT_LOG" 2>&1
+      L3_EAR_PLOT_EXIT=$?
+    elif command -v uv >/dev/null 2>&1; then
+      uv run --with numpy --with matplotlib python3 "$ROOT_DIR/scripts/generate_audio_ear_diagnostic.py"         --data-json "$AUDIO_EAR_DATA"         --waveform-raw "$AUDIO_EAR_RAW"         --output-png "$AUDIO_EAR_PNG" >"$AUDIO_EAR_PLOT_LOG" 2>&1
+      L3_EAR_PLOT_EXIT=$?
+    elif [[ -x "$HOME/.local/bin/uv" ]]; then
+      "$HOME/.local/bin/uv" run --with numpy --with matplotlib python3 "$ROOT_DIR/scripts/generate_audio_ear_diagnostic.py"         --data-json "$AUDIO_EAR_DATA"         --waveform-raw "$AUDIO_EAR_RAW"         --output-png "$AUDIO_EAR_PNG" >"$AUDIO_EAR_PLOT_LOG" 2>&1
+      L3_EAR_PLOT_EXIT=$?
+    else
+      echo "Neither python3(numpy+matplotlib) nor uv found for Audio Ear diagnostic plot." > "$AUDIO_EAR_PLOT_LOG"
+    fi
+  else
+    echo "Skipped diagnostic plot because waveform/data artifacts were missing." > "$AUDIO_EAR_PLOT_LOG"
+  fi
+  T1="$(now_sec)"
+  L3_EAR_ELAPSED="$(diff_sec "$T0" "$T1")"
+else
+  echo '{"status":"failed","exitCode":1,"note":"App binary missing"}' > "$AUDIO_EAR_JSON"
+fi
+echo "    exit=$L3_EAR_EXIT plot_exit=$L3_EAR_PLOT_EXIT elapsed=${L3_EAR_ELAPSED}s plot=$AUDIO_EAR_PNG"
+
+# ------------------------------------------------------------------------
 # (d) Layer 3b: Packaged .app Multi-State GUI Process Liveness Check
 # ------------------------------------------------------------------------
 echo ""
@@ -358,7 +402,7 @@ python3 - \
   "$L1_EXIT" "$L1_ELAPSED" "$L1_LOG" \
   "$PKG_EXIT" "$PKG_ELAPSED" "$HDI_EXIT" "$HDI_ELAPSED" "$APP_BUNDLE" "$DMG_PATH" \
   "$L2_EXIT" "$L2_ELAPSED" "$L2_JSON" \
-  "$L3_SELFTEST_EXIT" "$L3_SELFTEST_ELAPSED" "$L3_SELFTEST_JSON" "$L3_LIVE_EXIT" "$L3_LIVE_ELAPSED" "$L3_LIVE_JSON" "$L3D_EXIT" "$L3D_ELAPSED" "$L3D_JSON" "$GUI_RESULTS_TSV" \
+  "$L3_SELFTEST_EXIT" "$L3_SELFTEST_ELAPSED" "$L3_SELFTEST_JSON" "$L3_LIVE_EXIT" "$L3_LIVE_ELAPSED" "$L3_LIVE_JSON" "$L3_EAR_EXIT" "$L3_EAR_PLOT_EXIT" "$L3_EAR_ELAPSED" "$AUDIO_EAR_JSON" "$AUDIO_EAR_PNG" "$L3D_EXIT" "$L3D_ELAPSED" "$L3D_JSON" "$GUI_RESULTS_TSV" \
   "$L4_ELAPSED" "$BEFORE_CRASHES_FILE" "$AFTER_CRASHES_FILE" "$UNIFIED_LOG_FILE" \
   << 'PY'
 import json
@@ -372,7 +416,7 @@ from pathlib import Path
     l1_exit, l1_elapsed, l1_log_path,
     pkg_exit, pkg_elapsed, hdi_exit, hdi_elapsed, app_bundle, dmg_path,
     l2_exit, l2_elapsed, l2_json_path,
-    l3_exit, l3_elapsed, l3_json_path, l3_live_exit, l3_live_elapsed, l3_live_json_path, l3d_exit, l3d_elapsed, l3d_json_path, gui_tsv_path,
+    l3_exit, l3_elapsed, l3_json_path, l3_live_exit, l3_live_elapsed, l3_live_json_path, l3_ear_exit, l3_ear_plot_exit, l3_ear_elapsed, l3_ear_json_path, l3_ear_png_path, l3d_exit, l3d_elapsed, l3d_json_path, gui_tsv_path,
     l4_elapsed, before_crashes_path, after_crashes_path, unified_log_path
 ) = sys.argv[1:]
 
@@ -382,6 +426,8 @@ hdi_exit = int(hdi_exit)
 l2_exit = int(l2_exit)
 l3_exit = int(l3_exit)
 l3_live_exit = int(l3_live_exit)
+l3_ear_exit = int(l3_ear_exit)
+l3_ear_plot_exit = int(l3_ear_plot_exit)
 l3d_exit = int(l3d_exit)
 
 # Parse Layer 1 swift test output
@@ -495,6 +541,25 @@ if Path(gui_tsv_path).exists():
             })
 gui_status = "PASS" if (len(gui_states) == 5 and all(s["status"] == "PASS" for s in gui_states)) else "FAIL"
 
+# Parse Layer 3e Audio Ear report & diagnostic PNG
+l3_ear_data = {}
+if Path(l3_ear_json_path).exists():
+    try:
+        l3_ear_data = json.loads(Path(l3_ear_json_path).read_text(encoding="utf-8"))
+    except Exception as exc:
+        l3_ear_data = {"status": "failed", "note": f"Failed to parse audio_ear_report.json: {exc}"}
+else:
+    l3_ear_data = {"status": "failed", "note": "audio_ear_report.json missing"}
+
+ear_png_ok = Path(l3_ear_png_path).is_file() and Path(l3_ear_png_path).stat().st_size > 4096
+raw_ear_st = str(l3_ear_data.get("status", "failed")).lower()
+if raw_ear_st == "passed" and l3_ear_exit == 0 and l3_ear_plot_exit == 0 and ear_png_ok:
+    l3_ear_status = "PASS"
+elif raw_ear_st == "tcc_blocked" and l3_ear_exit == 2:
+    l3_ear_status = "BLOCKED_TCC"
+else:
+    l3_ear_status = "FAIL"
+
 # Parse Layer 4 Crash Watchdog & Unified Log Audit
 before_set = set(Path(before_crashes_path).read_text().splitlines()) if Path(before_crashes_path).exists() else set()
 after_set = set(Path(after_crashes_path).read_text().splitlines()) if Path(after_crashes_path).exists() else set()
@@ -530,6 +595,8 @@ if l3_selftest_status == "FAIL":
     hard_failures.append("Layer 3a (packaged .app --run-real-selftest)")
 if l3_live_status == "FAIL":
     hard_failures.append("Layer 3c (real audible loopback & non-snapshot wizard)")
+if l3_ear_status == "FAIL":
+    hard_failures.append("Layer 3e (Audio Ear real-hardware anti-clip/anti-pop/spectral gate & diagnostic PNG)")
 if l3d_status == "FAIL":
     hard_failures.append("Layer 3d (live GUI state-matrix E2E & screenshots)")
 if gui_status != "PASS":
@@ -542,7 +609,7 @@ tcc_blocked_items = [k for k, v in l3_items.items() if v == "BLOCKED_TCC"]
 if hard_failures:
     overall_status = "FAIL"
     final_exit_code = 1
-elif tcc_blocked_items or l3_selftest_status == "BLOCKED_TCC" or l3_live_status in ("BLOCKED_TCC", "ACOUSTIC_COUPLING_LOW") or l3d_status == "BLOCKED_TCC":
+elif tcc_blocked_items or l3_selftest_status == "BLOCKED_TCC" or l3_live_status in ("BLOCKED_TCC", "ACOUSTIC_COUPLING_LOW") or l3_ear_status == "BLOCKED_TCC" or l3d_status == "BLOCKED_TCC":
     overall_status = "BLOCKED_TCC"
     final_exit_code = 2
 else:
@@ -605,6 +672,15 @@ report = {
             "exit_code": l3_live_exit,
             "elapsed_sec": float(l3_live_elapsed),
             "details": l3_live_data,
+        },
+        "layer3e_audio_ear_quality_gate": {
+            "status": l3_ear_status,
+            "exit_code": l3_ear_exit,
+            "plot_exit_code": l3_ear_plot_exit,
+            "diagnostic_png": l3_ear_png_path,
+            "diagnostic_png_ok": ear_png_ok,
+            "elapsed_sec": float(l3_ear_elapsed),
+            "details": l3_ear_data,
         },
         "layer3d_live_gui_state_matrix": {
             "status": l3d_status,

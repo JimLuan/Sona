@@ -174,19 +174,21 @@ struct ContractSmokeTests {
         defer { a3_dsp_destroy(ctx) }
 
         a3_dsp_set_ab_mode(ctx, 0)
-        let injected: [Float] = [0.4, 0.4, 0.4, 0.4]
-        let tapIn: [Float] = [-0.9, -0.9, -0.9, -0.9]
-        var outL = [Float](repeating: 0.0, count: 4)
-        var outR = [Float](repeating: 0.0, count: 4)
+        let count = 2048 // 42.7 ms > 20 ms anti-pop ramp
+        let injected = [Float](repeating: 0.4, count: count)
+        let tapIn = [Float](repeating: -0.9, count: count)
+        var outL = [Float](repeating: 0.0, count: count)
+        var outR = [Float](repeating: 0.0, count: count)
 
         injected.withUnsafeBufferPointer { buf in
             a3_dsp_start_injection(ctx, buf.baseAddress!, UInt64(buf.count), 1, 0)
-            a3_dsp_process_planar(ctx, tapIn, tapIn, &outL, &outR, 4)
+            a3_dsp_process_planar(ctx, tapIn, tapIn, &outL, &outR, UInt32(count))
         }
 
-        for i in 0..<4 {
-            #expect(abs(outL[i] - 0.4) < 1e-5)
-            #expect(abs(outR[i] - 0.4) < 1e-5)
+        #expect(abs(outL[0]) < 0.01)
+        for i in (count - 512)..<count {
+            #expect(abs(outL[i] - 0.4) < 1e-4)
+            #expect(abs(outR[i] - 0.4) < 1e-4)
         }
         let telemetry = a3_dsp_read_telemetry(ctx)
         #expect(telemetry.injectActive == 0)

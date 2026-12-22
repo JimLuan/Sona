@@ -13,6 +13,7 @@ extern "C" {
 #define A3_DSP_BANK_SLOTS 3U
 #define A3_DSP_INVALID_SLOT 0xFFFFFFFFU
 #define A3_DSP_CROSSFADE_SECONDS 0.030
+#define A3_DSP_INJECT_RAMP_SECONDS 0.020
 
 typedef struct {
     double b0;
@@ -44,6 +45,10 @@ typedef struct {
     uint64_t injectCursor;
     uint64_t injectLength;
     uint32_t formatErrorCount;
+    float maxOutputPeak;
+    uint64_t clippedSampleCount;
+    float maxSlewRate;
+    uint64_t nonFiniteCount;
 } A3DSPTelemetry;
 
 typedef struct A3DSPContext A3DSPContext;
@@ -54,10 +59,10 @@ A3DSPContext * _Nullable a3_dsp_create(double sampleRate);
 /// Destroys a previously created DSP context (control thread only, after IOProc stops).
 void a3_dsp_destroy(A3DSPContext * _Nullable ctx);
 
-/// Updates sample rate and recomputes 30 ms cosine-squared crossfade step.
+/// Updates sample rate and recomputes 30 ms cosine-squared crossfade & 20 ms ramp steps.
 void a3_dsp_set_sample_rate(A3DSPContext * _Nonnull ctx, double sampleRate);
 
-/// Clears audio-thread biquad delay lines (call only when IOProc is stopped).
+/// Clears audio-thread biquad delay lines and re-arms startup anti-pop ramp (call only when IOProc is stopped).
 void a3_dsp_reset_states(A3DSPContext * _Nonnull ctx);
 
 /// Triple-buffer lock-free publish of a new filter bank.
@@ -74,7 +79,7 @@ void a3_dsp_set_ab_mode(A3DSPContext * _Nonnull ctx, uint32_t mode);
 void a3_dsp_set_loudness_align(A3DSPContext * _Nonnull ctx, uint32_t enabled);
 
 /// Starts lock-free injection of a pre-allocated Float32 buffer (calibration sweep or audition track).
-/// While injectActive == 1, injected samples strictly replace Tap input (muting external system audio).
+/// While injectActive == 1, injected samples smoothly crossfade over Tap input with a 20 ms raised-cosine ramp.
 /// channels: 1 (mono duplicated to L/R) or 2 (interleaved stereo).
 /// loop: 0 (one-shot) or 1 (continuous loop).
 void a3_dsp_start_injection(
@@ -85,10 +90,10 @@ void a3_dsp_start_injection(
     uint32_t loop
 );
 
-/// Stops active injection and restores Tap input.
+/// Requests smooth 20 ms raised-cosine fade-out of active injection and restores Tap input.
 void a3_dsp_stop_injection(A3DSPContext * _Nonnull ctx);
 
-/// Resets TCC zero-frame and peak telemetry counters.
+/// Resets TCC zero-frame, peak, clipping, slew, and non-finite telemetry counters.
 void a3_dsp_reset_telemetry(A3DSPContext * _Nonnull ctx);
 
 /// Reads an atomic snapshot of telemetry and generation confirmation counters.
