@@ -3,7 +3,7 @@ import Foundation
 /// Global frozen constants shared across all modules.
 public enum A3Constants {
     public static let bundleIdentifier = "com.a3acoustic.calibrator"
-    public static let appDisplayName = "A3 声学校准"
+    public static let appDisplayName = "房间声学校准"
     public static let appBundleName = "A3AcousticCalibrator.app"
     public static let appSupportFolderName = "A3AcousticCalibrator"
     public static let maxFilterStages = 8

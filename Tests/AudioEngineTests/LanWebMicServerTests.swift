@@ -111,6 +111,8 @@ struct LanWebMicServerTests {
         #expect(html.contains("/api/state"))
         #expect(html.contains("/api/audio"))
         #expect(html.contains("点一下开启手机麦克风"))
+        #expect(html.contains("<title>手机测音助手</title>"))
+        #expect(!html.contains("A3 手机测音助手"))
     }
 
     @Test("HTTPRequestAssembler reassembles fragmented >= 1 MB Content-Length upload")

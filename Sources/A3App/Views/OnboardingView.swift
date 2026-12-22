@@ -272,7 +272,7 @@ public struct OnboardingView: View {
                         Text(
                             viewModel.activeProfile != nil
                                 ? "重新放行系统声音权限即可恢复实时校准"
-                                : "还差一步：在系统设置中勾选「A3 声学校准」"
+                                : "还差一步：在系统设置中勾选「\(A3Constants.appDisplayName)」"
                         )
                             .font(DesignTokens.fontCardTitle)
                             .foregroundStyle(DesignTokens.textPrimary)
@@ -292,7 +292,7 @@ public struct OnboardingView: View {
 
                 VStack(alignment: .leading, spacing: 12) {
                     recoveryStepRow(index: 1, text: "点击下方按钮打开「隐私与安全性 › 系统录音」。")
-                    recoveryStepRow(index: 2, text: "在列表中打开「A3 声学校准」右侧开关（若系统提示重新打开应用，点击「退出并重新打开」即可）。")
+                    recoveryStepRow(index: 2, text: "在列表中打开「\(A3Constants.appDisplayName)」右侧开关（若系统提示重新打开应用，点击「退出并重新打开」即可）。")
                     recoveryStepRow(index: 3, text: "回到这里点击「我已勾选，重新检测」。")
                 }
                 .padding(.vertical, 4)

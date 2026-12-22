@@ -90,7 +90,7 @@ public struct ABWorkspaceView: View {
             VStack(spacing: 16) {
                 minimalistWaveHero.frame(height: 112)
                 VStack(spacing: 8) {
-                    Text("让你的理性派 A3 告别桌面嗡嗡声")
+                    Text("让你的音箱告别桌面嗡嗡声")
                         .font(DesignTokens.fontPageTitle)
                         .foregroundStyle(DesignTokens.textPrimary)
                         .multilineTextAlignment(.center)
@@ -121,7 +121,7 @@ public struct ABWorkspaceView: View {
             }
             .a3Card(padding: 24)
             Spacer(minLength: 10)
-            Text("零驱动 · 随时一键切回原声 · 仅在连接 A3 时生效")
+            Text("零驱动 · 随时一键切回原声 · 仅在连接已校准音箱时生效")
                 .font(DesignTokens.fontCaption)
                 .foregroundStyle(DesignTokens.textSecondary)
         }

@@ -56,7 +56,7 @@ public struct SnapshotLaunchConfig: Sendable, Equatable {
 /// Deterministic acoustic fixtures used by snapshot verification and protocol-only previews.
 public enum A3SampleAcousticFixtures {
     public static let sampleSpeaker = AudioDeviceDescriptor(
-        deviceID: 101, uid: "a3-soundbar-usb-001", name: "理性派 A3",
+        deviceID: 101, uid: "a3-soundbar-usb-001", name: "桌面音箱",
         sampleRate: 48_000, channelCount: 2, isInput: false, isOutput: true, isDefault: true
     )
     public static let sampleBuiltInSpeaker = AudioDeviceDescriptor(

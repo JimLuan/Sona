@@ -11,7 +11,7 @@ public enum LanWebMicPage {
         <head>
           <meta charset="utf-8" />
           <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-          <title>A3 手机测音助手</title>
+          <title>手机测音助手</title>
           <style>
             :root {
               color-scheme: dark;
@@ -101,7 +101,7 @@ public enum LanWebMicPage {
         <body>
           <main class="card">
             <div class="badge" id="connBadge">已连接电脑 · 局域网直连</div>
-            <h1>A3 手机测音助手</h1>
+            <h1>手机测音助手</h1>
             <p class="sub">请用 Safari 或 Chrome 打开，保持手机电量充足且不要锁屏。</p>
             <button class="btn" id="startBtn" type="button">点一下开启手机麦克风</button>
             <div class="meter-wrap" aria-hidden="true"><div class="meter-bar" id="meterBar"></div></div>

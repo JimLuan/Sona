@@ -216,7 +216,7 @@ public struct MenuBarPopoverView: View {
                     .padding(.vertical, 4)
 
                 popoverMenuRow(
-                    title: "退出 A3 声学校准",
+                    title: "退出\(A3Constants.appDisplayName)",
                     subtitle: "退出即恢复原声",
                     shortcut: "⌘Q",
                     icon: "power"

@@ -6,7 +6,7 @@ cd "$ROOT_DIR"
 
 APP_DIR="$ROOT_DIR/dist/A3AcousticCalibrator.app"
 DMG_PATH="$ROOT_DIR/dist/A3AcousticCalibrator.dmg"
-VOL_NAME="A3 声学校准"
+VOL_NAME="房间声学校准"
 
 if [[ ! -d "$APP_DIR" ]]; then
   "$ROOT_DIR/scripts/build_app.sh"

@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>zh-Hans</string>
 	<key>CFBundleDisplayName</key>
-	<string>A3 声学校准</string>
+	<string>房间声学校准</string>
 	<key>CFBundleExecutable</key>
 	<string>A3AcousticCalibrator</string>
 	<key>CFBundleIconFile</key>
@@ -27,7 +27,7 @@
 	<key>LSMinimumSystemVersion</key>
 	<string>15.0</string>
 	<key>NSAudioCaptureUsageDescription</key>
-	<string>用于实时接收并优化播放给理性派 A3 音箱的系统音频，不录制也不上传任何声音内容。</string>
+	<string>用于实时接收并优化播放给外接音箱的系统音频，不录制也不上传任何声音内容。</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>

@@ -340,7 +340,7 @@ struct AppViewModelTests {
 
         // Switch away to MacBook Speakers -> bypasses DSP, stops Tap, enters deviceDisconnected
         await vm.handleOutputDeviceChanged(A3SampleAcousticFixtures.sampleBuiltInSpeaker)
-        #expect(vm.appState == .deviceDisconnected(boundDeviceName: "理性派 A3"))
+        #expect(vm.appState == .deviceDisconnected(boundDeviceName: A3SampleAcousticFixtures.sampleSpeaker.name))
         #expect(!vm.isCalibratedB)
         #expect(dsp.abModes.last == false)
         let stopCountAfterDisconnect = await tap.stopCount
