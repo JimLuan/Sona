@@ -290,10 +290,14 @@ struct AppViewModelTests {
         #expect(vm.appState == .onboardingPermissions)
         #expect(!vm.isOnboardingReady)
 
-        await vm.requestAudioCapturePermission()
-        #expect(!vm.isOnboardingReady)
-
+        // Skipping Mac mic while system audio capture is still ungranted keeps onboarding blocked
         vm.skipMacMicrophoneForPhone()
+        #expect(vm.skippedMacMicrophoneForPhone)
+        #expect(!vm.isOnboardingReady)
+        #expect(vm.appState == .onboardingPermissions)
+
+        // Once system audio capture is granted, onboarding completes immediately without needing Mac mic
+        await vm.requestAudioCapturePermission()
         #expect(vm.isOnboardingReady)
         #expect(vm.appState == .emptyUncalibrated)
 

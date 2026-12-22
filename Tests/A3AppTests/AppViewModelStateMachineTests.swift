@@ -435,4 +435,137 @@ struct AppViewModelStateMachineTests {
         #expect(await tap.isRunning == true)
         #expect(await tap.startCount == startsAfterBootstrap + 1)
     }
+
+    @Test("Wave 10: Calibrated cold start without Mac mic permission lands directly in activeABPreview and never flashes onboarding")
+    @MainActor
+    func calibratedColdStartWithoutMicPermissionLandsDirectlyInWorkspace() async {
+        let probe = StubPermissionProbe(
+            micState: .denied,
+            audioResult: AudioCaptureProbeResult(state: .granted)
+        )
+        let dsp = SpyDSP()
+        let tap = SpyTap()
+        let store = InMemoryProfileStore()
+        store.savedProfile = A3SampleAcousticFixtures.makeSampleProfile()
+        store.skippedMacMic = false
+
+        let vm = AppViewModel(
+            dspController: dsp,
+            tapController: tap,
+            deviceMonitor: StubDeviceMonitor(),
+            profileStore: store,
+            permissionProbe: probe,
+            launchConfig: SnapshotLaunchConfig(state: nil, appearance: nil)
+        )
+
+        // Pre-bootstrap: must be in bootstrapping state and must NEVER default to .onboardingPermissions
+        #expect(vm.isBootstrapping == true)
+        #expect(vm.appState != .onboardingPermissions)
+        #expect(vm.activeProfile != nil)
+
+        await vm.bootstrap()
+        #expect(vm.isBootstrapping == false)
+        #expect(vm.audioCaptureGranted == true)
+        #expect(vm.microphoneGranted == false)
+        #expect(vm.skippedMacMicrophoneForPhone == false)
+        #expect(vm.appState == .activeABPreview(isCalibratedB: true, intensity: .standard))
+        #expect(await tap.isRunning == true)
+    }
+
+    @Test("Wave 10: Calibrated cold start without audio capture permission enters silentTapRecovery (never onboardingPermissions)")
+    @MainActor
+    func calibratedColdStartWithoutAudioCaptureEntersSilentTapRecovery() async {
+        let probe = StubPermissionProbe(
+            micState: .denied,
+            audioResult: AudioCaptureProbeResult(state: .denied, diagnosticMessage: "系统声音权限未放行")
+        )
+        let dsp = SpyDSP()
+        let tap = SpyTap()
+        let store = InMemoryProfileStore()
+        store.savedProfile = A3SampleAcousticFixtures.makeSampleProfile()
+
+        let vm = AppViewModel(
+            dspController: dsp,
+            tapController: tap,
+            deviceMonitor: StubDeviceMonitor(),
+            profileStore: store,
+            permissionProbe: probe,
+            launchConfig: SnapshotLaunchConfig(state: nil, appearance: nil)
+        )
+
+        #expect(vm.appState != .onboardingPermissions)
+        await vm.bootstrap()
+        #expect(vm.isBootstrapping == false)
+        #expect(vm.appState == .silentTapRecovery)
+        #expect(vm.activeProfile != nil)
+
+        // Restoring system audio capture permission alone (still no mic permission) recovers straight to calibrated workspace
+        probe.audioResult = AudioCaptureProbeResult(state: .granted)
+        await vm.recheckSilentTapRecovery()
+        #expect(vm.audioCaptureGranted == true)
+        #expect(vm.microphoneGranted == false)
+        #expect(vm.appState == .activeABPreview(isCalibratedB: true, intensity: .standard))
+    }
+
+    @Test("Wave 10: Uncalibrated cold start with audio capture granted skips onboarding straight to emptyUncalibrated even without Mac mic")
+    @MainActor
+    func uncalibratedColdStartWithAudioCaptureOnlySkipsOnboarding() async {
+        let probe = StubPermissionProbe(
+            micState: .notDetermined,
+            audioResult: AudioCaptureProbeResult(state: .granted)
+        )
+        let vm = AppViewModel(
+            deviceMonitor: StubDeviceMonitor(),
+            profileStore: InMemoryProfileStore(),
+            permissionProbe: probe,
+            launchConfig: SnapshotLaunchConfig(state: nil, appearance: nil)
+        )
+
+        #expect(vm.isBootstrapping == true)
+        #expect(vm.appState != .onboardingPermissions)
+
+        await vm.bootstrap()
+        #expect(vm.isBootstrapping == false)
+        #expect(vm.audioCaptureGranted == true)
+        #expect(vm.microphoneGranted == false)
+        #expect(vm.appState == .emptyUncalibrated)
+    }
+
+    @Test("Wave 10: Switching 3 intensity tiers updates activeDisplayMetrics curves and measured flags")
+    @MainActor
+    func threeTierSwitchingUpdatesActiveDisplayMetrics() async {
+        let probe = StubPermissionProbe(
+            micState: .granted,
+            audioResult: AudioCaptureProbeResult(state: .granted)
+        )
+        let store = InMemoryProfileStore()
+        store.savedProfile = A3SampleAcousticFixtures.makeSampleProfile()
+
+        let vm = AppViewModel(
+            dspController: SpyDSP(),
+            tapController: SpyTap(),
+            deviceMonitor: StubDeviceMonitor(),
+            profileStore: store,
+            permissionProbe: probe,
+            launchConfig: SnapshotLaunchConfig(state: nil, appearance: nil)
+        )
+        await vm.bootstrap()
+
+        let stdMetrics = vm.activeDisplayMetrics
+        #expect(stdMetrics?.isMeasuredForCurrentTier == true)
+
+        vm.setIntensity(.gentle)
+        let gentleMetrics = vm.activeDisplayMetrics
+        #expect(gentleMetrics?.isMeasuredForCurrentTier == false)
+
+        vm.setIntensity(.strong)
+        let strongMetrics = vm.activeDisplayMetrics
+        #expect(strongMetrics?.isMeasuredForCurrentTier == false)
+
+        #expect(gentleMetrics?.afterCurve != stdMetrics?.afterCurve)
+        #expect(strongMetrics?.afterCurve != stdMetrics?.afterCurve)
+        #expect(gentleMetrics?.afterCurve != strongMetrics?.afterCurve)
+        #expect(gentleMetrics?.effectivePeakReductionDB != stdMetrics?.effectivePeakReductionDB)
+        #expect(strongMetrics?.effectivePeakReductionDB != stdMetrics?.effectivePeakReductionDB)
+    }
 }

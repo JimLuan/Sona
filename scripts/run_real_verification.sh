@@ -207,29 +207,38 @@ L3D_M1_EXIT=0
 L3D_M2_EXIT=0
 L3D_M3A_EXIT=0
 L3D_M3B_EXIT=0
+L3D_M3C_EXIT=0
 
 if [[ -x "$APP_BIN" ]]; then
-  "$APP_BIN" --run-live-gui-e2e "$GUI_E2E_DIR" --profile-dir "$TMP_DIR/gui_e2e_profile_shared" --gui-e2e-scenario matrix1_authorized_calibration --gui-e2e-report-name matrix1.json > "$TMP_DIR/layer3d_m1.out" 2> "$TMP_DIR/layer3d_m1.err" || L3D_M1_EXIT=$?
+  GUI_PROFILE_ROOT="$TMP_DIR/gui_e2e_profiles_$(date +%s)_$$"
+  "$APP_BIN" --run-live-gui-e2e "$GUI_E2E_DIR" --profile-dir "$GUI_PROFILE_ROOT/shared" --gui-e2e-scenario matrix1_authorized_calibration --gui-e2e-report-name matrix1.json > "$TMP_DIR/layer3d_m1.out" 2> "$TMP_DIR/layer3d_m1.err" || L3D_M1_EXIT=$?
   echo "    [Matrix 1: authorized cold start + 3-pt calibration + A/B] exit=$L3D_M1_EXIT"
 
   if [[ $L3D_M1_EXIT -eq 0 ]]; then
-    "$APP_BIN" --run-live-gui-e2e "$GUI_E2E_DIR" --profile-dir "$TMP_DIR/gui_e2e_profile_shared" --gui-e2e-scenario matrix2_reentry_and_cancel --gui-e2e-report-name matrix2.json > "$TMP_DIR/layer3d_m2.out" 2> "$TMP_DIR/layer3d_m2.err" || L3D_M2_EXIT=$?
+    "$APP_BIN" --run-live-gui-e2e "$GUI_E2E_DIR" --profile-dir "$GUI_PROFILE_ROOT/shared" --gui-e2e-scenario matrix2_reentry_and_cancel --gui-e2e-report-name matrix2.json > "$TMP_DIR/layer3d_m2.out" 2> "$TMP_DIR/layer3d_m2.err" || L3D_M2_EXIT=$?
   else
     L3D_M2_EXIT=$L3D_M1_EXIT
   fi
   echo "    [Matrix 2: calibrated reentry + bypass/restart + cancel restore] exit=$L3D_M2_EXIT"
 
-  "$APP_BIN" --run-live-gui-e2e "$GUI_E2E_DIR" --profile-dir "$TMP_DIR/gui_e2e_profile_m3a" --gui-e2e-scenario matrix3_ungranted_onboarding --gui-e2e-simulate-ungranted --gui-e2e-report-name matrix3_ungranted.json > "$TMP_DIR/layer3d_m3a.out" 2> "$TMP_DIR/layer3d_m3a.err" || L3D_M3A_EXIT=$?
+  "$APP_BIN" --run-live-gui-e2e "$GUI_E2E_DIR" --profile-dir "$GUI_PROFILE_ROOT/m3a" --gui-e2e-scenario matrix3_ungranted_onboarding --gui-e2e-simulate-ungranted --gui-e2e-report-name matrix3_ungranted.json > "$TMP_DIR/layer3d_m3a.out" 2> "$TMP_DIR/layer3d_m3a.err" || L3D_M3A_EXIT=$?
   echo "    [Matrix 3a: cold ungranted onboarding] exit=$L3D_M3A_EXIT"
 
-  "$APP_BIN" --run-live-gui-e2e "$GUI_E2E_DIR" --profile-dir "$TMP_DIR/gui_e2e_profile_m3b" --gui-e2e-scenario matrix3_env_issue_recovery --gui-e2e-simulate-env-issue outputNotReady --gui-e2e-report-name matrix3_env_issue.json > "$TMP_DIR/layer3d_m3b.out" 2> "$TMP_DIR/layer3d_m3b.err" || L3D_M3B_EXIT=$?
+  "$APP_BIN" --run-live-gui-e2e "$GUI_E2E_DIR" --profile-dir "$GUI_PROFILE_ROOT/m3b" --gui-e2e-scenario matrix3_env_issue_recovery --gui-e2e-simulate-env-issue outputNotReady --gui-e2e-report-name matrix3_env_issue.json > "$TMP_DIR/layer3d_m3b.out" 2> "$TMP_DIR/layer3d_m3b.err" || L3D_M3B_EXIT=$?
   echo "    [Matrix 3b: env issue outputNotReady + back to selectMic] exit=$L3D_M3B_EXIT"
+
+  if [[ $L3D_M1_EXIT -eq 0 ]]; then
+    "$APP_BIN" --run-live-gui-e2e "$GUI_E2E_DIR" --profile-dir "$GUI_PROFILE_ROOT/shared" --gui-e2e-scenario matrix3_calibrated_ungranted_recovery --gui-e2e-simulate-ungranted --gui-e2e-report-name matrix3_calibrated_ungranted.json > "$TMP_DIR/layer3d_m3c.out" 2> "$TMP_DIR/layer3d_m3c.err" || L3D_M3C_EXIT=$?
+  else
+    L3D_M3C_EXIT=$L3D_M1_EXIT
+  fi
+  echo "    [Matrix 3c: calibrated profile + ungranted -> silentTapRecovery] exit=$L3D_M3C_EXIT"
 else
-  L3D_M1_EXIT=1; L3D_M2_EXIT=1; L3D_M3A_EXIT=1; L3D_M3B_EXIT=1
+  L3D_M1_EXIT=1; L3D_M2_EXIT=1; L3D_M3A_EXIT=1; L3D_M3B_EXIT=1; L3D_M3C_EXIT=1
 fi
 
 L3D_EXIT=0
-for rc in "$L3D_M1_EXIT" "$L3D_M2_EXIT" "$L3D_M3A_EXIT" "$L3D_M3B_EXIT"; do
+for rc in "$L3D_M1_EXIT" "$L3D_M2_EXIT" "$L3D_M3A_EXIT" "$L3D_M3B_EXIT" "$L3D_M3C_EXIT"; do
   if [[ "$rc" -eq 1 ]]; then
     L3D_EXIT=1
     break
@@ -241,7 +250,7 @@ for rc in "$L3D_M1_EXIT" "$L3D_M2_EXIT" "$L3D_M3A_EXIT" "$L3D_M3B_EXIT"; do
   fi
 done
 
-python3 - "$GUI_E2E_DIR" "$L3D_JSON" "$L3D_M1_EXIT" "$L3D_M2_EXIT" "$L3D_M3A_EXIT" "$L3D_M3B_EXIT" << 'L3DPY'
+python3 - "$GUI_E2E_DIR" "$L3D_JSON" "$L3D_M1_EXIT" "$L3D_M2_EXIT" "$L3D_M3A_EXIT" "$L3D_M3B_EXIT" "$L3D_M3C_EXIT" << 'L3DPY'
 import json, sys
 from pathlib import Path
 
@@ -252,12 +261,14 @@ exits = {
     "matrix2_reentry_and_cancel": int(sys.argv[4]),
     "matrix3_ungranted_onboarding": int(sys.argv[5]),
     "matrix3_env_issue_recovery": int(sys.argv[6]),
+    "matrix3_calibrated_ungranted_recovery": int(sys.argv[7]),
 }
 report_files = {
     "matrix1_authorized_calibration": "matrix1.json",
     "matrix2_reentry_and_cancel": "matrix2.json",
     "matrix3_ungranted_onboarding": "matrix3_ungranted.json",
     "matrix3_env_issue_recovery": "matrix3_env_issue.json",
+    "matrix3_calibrated_ungranted_recovery": "matrix3_calibrated_ungranted.json",
 }
 expected_screenshots = [
     "01_authorized_cold_empty.png",
@@ -269,6 +280,9 @@ expected_screenshots = [
     "07_ab_playing_B.png",
     "08_ab_playing_A.png",
     "09_ab_tier_gentle.png",
+    "09a_ab_tier_gentle_pro.png",
+    "09b_ab_tier_standard_pro.png",
+    "09c_ab_tier_strong_pro.png",
     "10_reentry_calibrated_main.png",
     "11_bypassed_original.png",
     "12_restored_calibrated_B.png",
@@ -277,6 +291,7 @@ expected_screenshots = [
     "15_cold_ungranted_onboarding.png",
     "16_env_issue_output_not_ready.png",
     "17_env_issue_back_to_select_mic.png",
+    "18_calibrated_ungranted_recovery.png",
 ]
 scenarios = {}
 for name, fname in report_files.items():

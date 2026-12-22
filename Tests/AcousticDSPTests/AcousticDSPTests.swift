@@ -432,4 +432,105 @@ struct AcousticDSPTests {
         #expect(abs(magCorner - (-5.25)) < 0.25)
         #expect(abs(magHigh) < 0.05)
     }
+
+    @Test("TierCurveDisplayMetrics differentiates gentle, standard, and strong curves and marks only verified tier as measured")
+    func tierCurveDisplayMetricsDifferentiatesAllThreeTiers() {
+        let freqs = Deconvolver.canonicalFrequencyGrid(count: 256, minHz: 20.0, maxHz: 20_000.0)
+        // Wall-adjacent resonant room with strong 72 Hz (+12 dB) and 145 Hz (+7.5 dB) peaks
+        let mags = freqs.map { f -> Double in
+            let lowRoll = f < 55.0 ? -12.0 * log2(55.0 / f) : 0.0
+            let peak1 = 12.0 * exp(-pow(log2(f / 72.0) / 0.18, 2))
+            let peak2 = 7.5 * exp(-pow(log2(f / 145.0) / 0.20, 2))
+            let peak3 = 3.2 * exp(-pow(log2(f / 220.0) / 0.22, 2))
+            return lowRoll + peak1 + peak2 + peak3
+        }
+        let curveA = FrequencyResponseCurve(frequenciesHz: freqs, magnitudesDB: mags)
+        let solved = PEQSolver.solveAllPresets(response: curveA, sampleRate: 48_000.0)
+        let stdPreset = solved.presets[.standard]!
+        let gentlePreset = solved.presets[.gentle]!
+        let strongPreset = solved.presets[.strong]!
+
+        let stdMags = freqs.map { f in
+            (curveA.magnitudeDB(at: f) ?? 0.0) + PEQSolver.combinedMagnitudeDB(of: stdPreset.sections, at: f, sampleRate: 48_000.0)
+        }
+        let curveBStd = FrequencyResponseCurve(frequenciesHz: freqs, magnitudesDB: stdMags)
+        let report = ClosedLoopVerificationReport(
+            H_A_center: curveA,
+            H_A_avg: curveA,
+            H_B_center: curveBStd,
+            H_B_est: curveBStd,
+            targetCurve: solved.targetCurve,
+            primaryPeakFrequencyHz: 72.0,
+            predictedPeakReductionDB: PEQSolver.combinedMagnitudeDB(of: stdPreset.sections, at: 72.0, sampleRate: 48_000.0),
+            effectivePeakReductionDB: PEQSolver.combinedMagnitudeDB(of: stdPreset.sections, at: 72.0, sampleRate: 48_000.0),
+            peakExcessBeforeDB: 12.0,
+            peakExcessAfterDB: 1.5,
+            stdDevBeforeDB: 4.1,
+            stdDevAfterDB: 1.2,
+            midHighDeltaDB: 0.08,
+            smoothnessImprovementPercent: 71,
+            flatRoomBypass: false,
+            convergedRounds: 1,
+            verified: true
+        )
+
+        let gentleMetrics = TierCurveDisplayMetrics.evaluate(
+            report: report, activePreset: gentlePreset, verifiedIntensity: .standard, sampleRate: 48_000.0
+        )
+        let standardMetrics = TierCurveDisplayMetrics.evaluate(
+            report: report, activePreset: stdPreset, verifiedIntensity: .standard, sampleRate: 48_000.0
+        )
+        let strongMetrics = TierCurveDisplayMetrics.evaluate(
+            report: report, activePreset: strongPreset, verifiedIntensity: .standard, sampleRate: 48_000.0
+        )
+
+        #expect(standardMetrics.isMeasuredForCurrentTier == true)
+        #expect(gentleMetrics.isMeasuredForCurrentTier == false)
+        #expect(strongMetrics.isMeasuredForCurrentTier == false)
+        #expect(standardMetrics.afterCurve == report.H_B_est)
+        #expect(gentleMetrics.afterCurve != standardMetrics.afterCurve)
+        #expect(strongMetrics.afterCurve != standardMetrics.afterCurve)
+        #expect(gentleMetrics.afterCurve != strongMetrics.afterCurve)
+
+        let peakGentle = gentleMetrics.afterCurve.magnitudeDB(at: 72.0) ?? 0
+        let peakStd = standardMetrics.afterCurve.magnitudeDB(at: 72.0) ?? 0
+        let peakStrong = strongMetrics.afterCurve.magnitudeDB(at: 72.0) ?? 0
+        // Stronger tier cuts more deeply at the 72 Hz primary peak
+        #expect(peakGentle > peakStd + 1.0)
+        #expect(peakStd > peakStrong + 0.5)
+        #expect(abs(gentleMetrics.effectivePeakReductionDB - standardMetrics.effectivePeakReductionDB) > 1.0)
+        #expect(abs(strongMetrics.effectivePeakReductionDB - standardMetrics.effectivePeakReductionDB) > 0.5)
+        #expect(gentleMetrics.midHighDeltaDB < 0.5)
+        #expect(strongMetrics.midHighDeltaDB < 0.5)
+    }
+
+    @Test("Legacy CalibrationProfile JSON without verifiedIntensity decodes cleanly defaulting to .standard")
+    func legacyCalibrationProfileDecodesWithoutVerifiedIntensity() throws {
+        let curve = FrequencyResponseCurve(frequenciesHz: [20, 68, 1000, 20000], magnitudesDB: [-2, 8, 0, -1])
+        let report = ClosedLoopVerificationReport(
+            H_A_center: curve, H_A_avg: curve, H_B_center: curve, H_B_est: curve, targetCurve: curve,
+            primaryPeakFrequencyHz: 68, predictedPeakReductionDB: -6, effectivePeakReductionDB: -6,
+            peakExcessBeforeDB: 8, peakExcessAfterDB: 2, stdDevBeforeDB: 3.0, stdDevAfterDB: 1.0,
+            midHighDeltaDB: 0.1, smoothnessImprovementPercent: 67, flatRoomBypass: false,
+            convergedRounds: 1, verified: true
+        )
+        let profile = CalibrationProfile(
+            deviceBinding: OutputDeviceBinding(deviceUID: "a3-uid", deviceName: "A3", sampleRate: 48_000),
+            selectedIntensity: .gentle,
+            verifiedIntensity: .strong,
+            presets: [.gentle: FilterPreset(intensity: .gentle, sections: [BiquadSection(frequencyHz: 68, gainDB: -5, q: 3.5)], makeupGainDB: 0.5)],
+            micSource: .builtInMac,
+            measurements: [],
+            verificationReport: report
+        )
+        let encoded = try JSONEncoder().encode(profile)
+        var obj = try JSONSerialization.jsonObject(with: encoded) as! [String: Any]
+        obj.removeValue(forKey: "verifiedIntensity")
+        let legacyData = try JSONSerialization.data(withJSONObject: obj)
+
+        let decoded = try JSONDecoder().decode(CalibrationProfile.self, from: legacyData)
+        #expect(decoded.verifiedIntensity == .standard)
+        #expect(decoded.selectedIntensity == .gentle)
+        #expect(decoded.deviceBinding.deviceUID == "a3-uid")
+    }
 }

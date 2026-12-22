@@ -390,6 +390,7 @@ public struct CalibrationProfile: Codable, Sendable, Equatable, Identifiable {
     public let schemaVersion: Int
     public var deviceBinding: OutputDeviceBinding
     public var selectedIntensity: CalibrationIntensity
+    public var verifiedIntensity: CalibrationIntensity
     public var presets: [CalibrationIntensity: FilterPreset]
     public var micSource: MicSourceKind
     public var measurements: [MeasurementPoint]
@@ -403,6 +404,7 @@ public struct CalibrationProfile: Codable, Sendable, Equatable, Identifiable {
         schemaVersion: Int = 1,
         deviceBinding: OutputDeviceBinding,
         selectedIntensity: CalibrationIntensity = .standard,
+        verifiedIntensity: CalibrationIntensity = .standard,
         presets: [CalibrationIntensity: FilterPreset],
         micSource: MicSourceKind,
         measurements: [MeasurementPoint],
@@ -415,6 +417,7 @@ public struct CalibrationProfile: Codable, Sendable, Equatable, Identifiable {
         self.schemaVersion = schemaVersion
         self.deviceBinding = deviceBinding
         self.selectedIntensity = selectedIntensity
+        self.verifiedIntensity = verifiedIntensity
         self.presets = presets
         self.micSource = micSource
         self.measurements = measurements
@@ -424,8 +427,53 @@ public struct CalibrationProfile: Codable, Sendable, Equatable, Identifiable {
         self.updatedAt = updatedAt
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case schemaVersion
+        case deviceBinding
+        case selectedIntensity
+        case verifiedIntensity
+        case presets
+        case micSource
+        case measurements
+        case verificationReport
+        case loudnessAlignEnabled
+        case createdAt
+        case updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(UUID.self, forKey: .id)
+        self.schemaVersion = try container.decode(Int.self, forKey: .schemaVersion)
+        self.deviceBinding = try container.decode(OutputDeviceBinding.self, forKey: .deviceBinding)
+        self.selectedIntensity = try container.decode(CalibrationIntensity.self, forKey: .selectedIntensity)
+        self.verifiedIntensity = try container.decodeIfPresent(CalibrationIntensity.self, forKey: .verifiedIntensity) ?? .standard
+        self.presets = try container.decode([CalibrationIntensity: FilterPreset].self, forKey: .presets)
+        self.micSource = try container.decode(MicSourceKind.self, forKey: .micSource)
+        self.measurements = try container.decode([MeasurementPoint].self, forKey: .measurements)
+        self.verificationReport = try container.decode(ClosedLoopVerificationReport.self, forKey: .verificationReport)
+        self.loudnessAlignEnabled = try container.decode(Bool.self, forKey: .loudnessAlignEnabled)
+        self.createdAt = try container.decode(Date.self, forKey: .createdAt)
+        self.updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+    }
+
     public var activePreset: FilterPreset? {
         presets[selectedIntensity]
+    }
+
+    /// Computes display curve and acoustic summary metrics for the currently selected intensity tier.
+    public func displayMetrics(
+        for intensity: CalibrationIntensity? = nil,
+        sampleRate: Double? = nil
+    ) -> TierCurveDisplayMetrics {
+        let tier = intensity ?? selectedIntensity
+        return TierCurveDisplayMetrics.evaluate(
+            report: verificationReport,
+            activePreset: presets[tier],
+            verifiedIntensity: verifiedIntensity,
+            sampleRate: sampleRate ?? deviceBinding.sampleRate
+        )
     }
 }
 

@@ -141,7 +141,7 @@ public enum A3SampleAcousticFixtures {
             MeasurementPoint(position: $0, curve: curveA, snrDB: 28.5, psnrDB: 36.2, coherence20To300Hz: 0.94)
         }
         return CalibrationProfile(
-            deviceBinding: binding, selectedIntensity: intensity, presets: presets,
+            deviceBinding: binding, selectedIntensity: intensity, verifiedIntensity: .standard, presets: presets,
             micSource: .continuityCamera, measurements: points,
             verificationReport: report, loudnessAlignEnabled: true
         )
@@ -173,15 +173,35 @@ public struct RootContentView: View {
 
     public var body: some View {
         Group {
-            switch viewModel.appState {
-            case .onboardingPermissions:
-                OnboardingView(viewModel: viewModel, isSilentTapRecovery: false)
-            case .silentTapRecovery:
-                OnboardingView(viewModel: viewModel, isSilentTapRecovery: true)
-            case .wizard(let step, let issue):
-                WizardView(viewModel: viewModel, step: step, issue: issue)
-            case .emptyUncalibrated, .deviceDisconnected, .activeABPreview, .bypassedOriginal:
-                ABWorkspaceView(viewModel: viewModel)
+            if viewModel.isBootstrapping {
+                VStack(spacing: 14) {
+                    Spacer()
+                    Image(systemName: "waveform.circle.fill")
+                        .font(.system(size: 32))
+                        .foregroundStyle(DesignTokens.accentCalibrated)
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(
+                        viewModel.activeProfile != nil
+                            ? "正在恢复「\(viewModel.boundDeviceName)」校准状态…"
+                            : "正在检测音频环境…"
+                    )
+                    .font(DesignTokens.fontBodyMedium)
+                    .foregroundStyle(DesignTokens.textSecondary)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                switch viewModel.appState {
+                case .onboardingPermissions:
+                    OnboardingView(viewModel: viewModel, isSilentTapRecovery: false)
+                case .silentTapRecovery:
+                    OnboardingView(viewModel: viewModel, isSilentTapRecovery: true)
+                case .wizard(let step, let issue):
+                    WizardView(viewModel: viewModel, step: step, issue: issue)
+                case .emptyUncalibrated, .deviceDisconnected, .activeABPreview, .bypassedOriginal:
+                    ABWorkspaceView(viewModel: viewModel)
+                }
             }
         }
         .padding(.leading, DesignTokens.windowHorizontalPadding)

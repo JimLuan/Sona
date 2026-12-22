@@ -69,6 +69,8 @@ enum LiveGUIEndToEndRunner {
                 report = await executeMatrix3UngrantedOnboarding(window: window, viewModel: viewModel, outputDir: outputDir)
             case "matrix3_env_issue_recovery":
                 report = await executeMatrix3EnvIssueRecovery(window: window, viewModel: viewModel, outputDir: outputDir)
+            case "matrix3_calibrated_ungranted_recovery":
+                report = await executeMatrix3CalibratedUngrantedRecovery(window: window, viewModel: viewModel, outputDir: outputDir)
             default:
                 report = await executeMatrix1AuthorizedCalibration(window: window, viewModel: viewModel, outputDir: outputDir)
             }
@@ -131,7 +133,8 @@ enum LiveGUIEndToEndRunner {
 
         // AC-01: Cold start with empty --profile-dir on authorized host must auto-skip onboarding -> .emptyUncalibrated
         let tLaunch = CFAbsoluteTimeGetCurrent()
-        let settled = await waitUntil(timeout: 6.0) {
+        let settled = await waitUntil(timeout: 8.0) {
+            guard !viewModel.isBootstrapping else { return false }
             if case .emptyUncalibrated = viewModel.appState { return true }
             if case .onboardingPermissions = viewModel.appState {
                 return !viewModel.isCheckingAudioCapturePermission && !viewModel.isCheckingMicrophonePermission && viewModel.currentOutputDevice != nil
@@ -346,6 +349,72 @@ enum LiveGUIEndToEndRunner {
             detail: "intensity=\(viewModel.selectedIntensity), isCalibratedB=\(viewModel.isCalibratedB), playing=\(viewModel.isPlayingReferenceTrack)"
         )
 
+        // AC-W10-01: Expand ProCurveDetailsView and click all 3 tiers (gentle / standard / strong),
+        // capturing real PNGs and hard-asserting curve & metric differentiation across all 3 tiers.
+        let tProTiers = CFAbsoluteTimeGetCurrent()
+        let pressedExpand = inAB ? pressButton(in: window, matchingAny: ["查看详细声学曲线"]) : false
+        try? await Task.sleep(for: .milliseconds(500))
+        let proExpanded = viewModel.showProCurveDetails
+
+        let gentleMetrics = viewModel.activeDisplayMetrics
+        let gentleWindowText = dumpAllWindowText()
+        let gentleLegendOK = gentleWindowText.contains("当前档位曲线") && !gentleWindowText.contains("校准后实测")
+        recordStep(
+            name: "AC-W10-01a_tier_gentle_pro_curve",
+            button: "查看详细声学曲线 (柔和)",
+            file: "09a_ab_tier_gentle_pro.png",
+            t0: tProTiers,
+            passed: pressedExpand && proExpanded && viewModel.selectedIntensity == .gentle && gentleMetrics?.isMeasuredForCurrentTier == false && gentleLegendOK,
+            detail: "expanded=\(proExpanded), cut=\(String(format: "%.2f", gentleMetrics?.effectivePeakReductionDB ?? 0))dB, smooth=\(gentleMetrics?.smoothnessImprovementPercent ?? 0)%, measured=\(gentleMetrics?.isMeasuredForCurrentTier ?? true), legendOK=\(gentleLegendOK)"
+        )
+
+        let tStdTier = CFAbsoluteTimeGetCurrent()
+        let pressedStd = inAB ? pressButton(in: window, matchingAny: ["标准（推荐）", "标准"]) : false
+        try? await Task.sleep(for: .milliseconds(500))
+        let stdMetrics = viewModel.activeDisplayMetrics
+        let stdWindowText = dumpAllWindowText()
+        let stdLegendOK = stdWindowText.contains("校准后实测")
+        recordStep(
+            name: "AC-W10-01b_tier_standard_pro_curve",
+            button: "标准（推荐）",
+            file: "09b_ab_tier_standard_pro.png",
+            t0: tStdTier,
+            passed: pressedStd && viewModel.selectedIntensity == .standard && stdMetrics?.isMeasuredForCurrentTier == true && stdLegendOK,
+            detail: "pressed=\(pressedStd), cut=\(String(format: "%.2f", stdMetrics?.effectivePeakReductionDB ?? 0))dB, smooth=\(stdMetrics?.smoothnessImprovementPercent ?? 0)%, measured=\(stdMetrics?.isMeasuredForCurrentTier ?? false), legendOK=\(stdLegendOK)"
+        )
+
+        let tStrongTier = CFAbsoluteTimeGetCurrent()
+        let pressedStrong = inAB ? pressButton(in: window, matchingAny: ["强力去轰头"]) : false
+        try? await Task.sleep(for: .milliseconds(500))
+        let strongMetrics = viewModel.activeDisplayMetrics
+        let strongWindowText = dumpAllWindowText()
+        let strongLegendOK = strongWindowText.contains("当前档位曲线") && !strongWindowText.contains("校准后实测")
+
+        let curvesDistinct: Bool = {
+            guard let g = gentleMetrics, let s = stdMetrics, let st = strongMetrics else { return false }
+            let diffGS = maxCurveDiffLowBand(g.afterCurve, s.afterCurve)
+            let diffSSt = maxCurveDiffLowBand(s.afterCurve, st.afterCurve)
+            let diffGSt = maxCurveDiffLowBand(g.afterCurve, st.afterCurve)
+            return g.afterCurve != s.afterCurve
+                && s.afterCurve != st.afterCurve
+                && g.afterCurve != st.afterCurve
+                && diffGS > 0.05
+                && diffSSt > 0.05
+                && diffGSt > 0.1
+        }()
+        recordStep(
+            name: "AC-W10-01c_tier_strong_pro_curve_diff",
+            button: "强力去轰头",
+            file: "09c_ab_tier_strong_pro.png",
+            t0: tStrongTier,
+            passed: pressedStrong && viewModel.selectedIntensity == .strong && strongMetrics?.isMeasuredForCurrentTier == false && strongLegendOK && curvesDistinct,
+            detail: "pressed=\(pressedStrong), cut=\(String(format: "%.2f", strongMetrics?.effectivePeakReductionDB ?? 0))dB, smooth=\(strongMetrics?.smoothnessImprovementPercent ?? 0)%, curvesDistinct=\(curvesDistinct), legendOK=\(strongLegendOK)"
+        )
+
+        // Restore to .standard before exit so Matrix 2 reentry starts on default standard tier
+        _ = pressButton(in: window, matchingAny: ["标准（推荐）", "标准"])
+        try? await Task.sleep(for: .milliseconds(300))
+
         let allPassed = steps.allSatisfy(\.passed) && tapErrors == 0 && tapNonZero > 0
         let verSummary = viewModel.activeProfile.map { p in
             let r = p.verificationReport
@@ -411,7 +480,8 @@ enum LiveGUIEndToEndRunner {
 
         // AC-08: Fresh process launch reusing saved profile must skip onboarding & empty -> .activeABPreview + tap running
         let tReentry = CFAbsoluteTimeGetCurrent()
-        let landedCalibrated = await waitUntil(timeout: 8.0) {
+        let landedCalibrated = await waitUntil(timeout: 12.0) {
+            guard !viewModel.isBootstrapping else { return false }
             if case .activeABPreview(isCalibratedB: true, _) = viewModel.appState { return true }
             return false
         }
@@ -449,14 +519,15 @@ enum LiveGUIEndToEndRunner {
             )
         }
 
-        let ac08OK = landedCalibrated && viewModel.activeProfile != nil && tapRunningOnReentry
+        let noSkipFlag = !viewModel.skippedMacMicrophoneForPhone
+        let ac08OK = landedCalibrated && viewModel.activeProfile != nil && tapRunningOnReentry && noSkipFlag && !viewModel.isBootstrapping
         recordStep(
             name: "AC-08_reentry_calibrated_main",
             button: nil,
             file: "10_reentry_calibrated_main.png",
             t0: tReentry,
             passed: ac08OK,
-            detail: "landedCalibrated=\(landedCalibrated), hasProfile=\(viewModel.activeProfile != nil), tapRunning=\(tapRunningOnReentry)"
+            detail: "landedCalibrated=\(landedCalibrated), hasProfile=\(viewModel.activeProfile != nil), tapRunning=\(tapRunningOnReentry), skippedMacMic=\(viewModel.skippedMacMicrophoneForPhone)"
         )
 
         // AC-09: Click "恢复原声" -> .bypassedOriginal (tap stopped) -> Click "已校准" (tap auto-restarts) -> Click "试听参考曲"
@@ -590,7 +661,10 @@ enum LiveGUIEndToEndRunner {
         let iso = ISO8601DateFormatter().string(from: Date())
 
         let t0 = CFAbsoluteTimeGetCurrent()
-        try? await Task.sleep(for: .milliseconds(900))
+        _ = await waitUntil(timeout: 6.0) {
+            !viewModel.isBootstrapping && viewModel.appState == .onboardingPermissions
+        }
+        try? await Task.sleep(for: .milliseconds(400))
         let outDev = viewModel.currentOutputDevice
         let inDev = viewModel.availableInputDevices.first(where: { $0.isDefault }) ?? viewModel.availableInputDevices.first
 
@@ -690,7 +764,8 @@ enum LiveGUIEndToEndRunner {
         }
 
         let t0 = CFAbsoluteTimeGetCurrent()
-        let reachedEmpty = await waitUntil(timeout: 6.0) {
+        let reachedEmpty = await waitUntil(timeout: 8.0) {
+            guard !viewModel.isBootstrapping else { return false }
             if case .emptyUncalibrated = viewModel.appState { return true }
             return false
         }
@@ -782,6 +857,80 @@ enum LiveGUIEndToEndRunner {
         )
     }
 
+    // MARK: - Matrix 3c (AC-W10-02): Calibrated Profile + Ungranted Audio Capture -> .silentTapRecovery (Never Onboarding)
+
+    private static func executeMatrix3CalibratedUngrantedRecovery(
+        window: NSWindow,
+        viewModel: AppViewModel,
+        outputDir: String
+    ) async -> LiveGUIEndToEndReport {
+        try? FileManager.default.createDirectory(atPath: outputDir, withIntermediateDirectories: true)
+        var steps: [LiveGUIStepRecord] = []
+        var failureReason: String?
+        let iso = ISO8601DateFormatter().string(from: Date())
+
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let settled = await waitUntil(timeout: 6.0) {
+            !viewModel.isBootstrapping && viewModel.appState == .silentTapRecovery
+        }
+        try? await Task.sleep(for: .milliseconds(500))
+        let outDev = viewModel.currentOutputDevice
+        let inDev = viewModel.availableInputDevices.first(where: { $0.isDefault }) ?? viewModel.availableInputDevices.first
+
+        let inSilentTapRecovery: Bool
+        if case .silentTapRecovery = viewModel.appState { inSilentTapRecovery = true } else { inSilentTapRecovery = false }
+        let hasSavedProfile = viewModel.activeProfile != nil
+        let windowText = dumpAllWindowText()
+        let showsPreservedCopy = windowText.contains("已保留") && windowText.contains("重新放行系统声音权限即可恢复实时校准")
+        let noFirstRunTwoStepCopy = !windowText.contains("只需两步")
+
+        let file = "18_calibrated_ungranted_recovery.png"
+        let saved = captureWindowPNG(window: window, to: (outputDir as NSString).appendingPathComponent(file))
+        let ok = settled && inSilentTapRecovery && hasSavedProfile && showsPreservedCopy && noFirstRunTwoStepCopy && saved
+        if !ok {
+            failureReason = "AC-W10-02 calibrated ungranted recovery failed: settled=\(settled), state=\(viewModel.appState), hasProfile=\(hasSavedProfile), preservedCopy=\(showsPreservedCopy), noTwoStep=\(noFirstRunTwoStepCopy), saved=\(saved)"
+        }
+        steps.append(LiveGUIStepRecord(
+            step: "AC-W10-02_calibrated_ungranted_recovery",
+            buttonPressed: nil,
+            screenshotFile: file,
+            appStateSummary: String(describing: viewModel.appState),
+            elapsedSeconds: CFAbsoluteTimeGetCurrent() - t0,
+            passed: ok,
+            detail: "inSilentTapRecovery=\(inSilentTapRecovery), hasProfile=\(hasSavedProfile), preservedCopy=\(showsPreservedCopy), noTwoStep=\(noFirstRunTwoStepCopy)"
+        ))
+
+        return LiveGUIEndToEndReport(
+            timestamp: iso,
+            scenario: "matrix3_calibrated_ungranted_recovery",
+            status: ok ? "passed" : "failed",
+            overallPassed: ok,
+            outputDevice: outDev?.name ?? "unknown",
+            outputSampleRateHz: outDev?.sampleRate ?? 0,
+            inputDevice: inDev?.name ?? "unknown",
+            inputSampleRateHz: inDev?.sampleRate ?? 0,
+            steps: steps,
+            solvedFilterCount: viewModel.activeProfile?.presets.count ?? 0,
+            measuredPointCount: viewModel.activeProfile?.measurements.count ?? 0,
+            verificationSummary: nil,
+            tapNonZeroBuffers: 0,
+            tapFormatErrorCount: 0,
+            tapOutputPeak: 0,
+            failureReason: failureReason
+        )
+    }
+
+    private static func maxCurveDiffLowBand(_ lhs: FrequencyResponseCurve, _ rhs: FrequencyResponseCurve) -> Double {
+        let grid = Deconvolver.canonicalFrequencyGrid(count: 96, minHz: 25.0, maxHz: 300.0)
+        var maxDiff = 0.0
+        for f in grid {
+            let a = lhs.magnitudeDB(at: f) ?? 0.0
+            let b = rhs.magnitudeDB(at: f) ?? 0.0
+            maxDiff = max(maxDiff, abs(a - b))
+        }
+        return maxDiff
+    }
+
     // MARK: - Helpers
 
     private static func waitUntil(timeout: Double, condition: @MainActor () -> Bool) async -> Bool {
@@ -847,9 +996,12 @@ enum LiveGUIEndToEndRunner {
         while !queue.isEmpty {
             let el = queue.removeFirst()
             let role = (axCopy(el, kAXRoleAttribute) as? String) ?? ""
-            if role == kAXButtonRole || role == kAXRadioButtonRole || role == kAXCheckBoxRole {
+            if role == kAXButtonRole || role == kAXRadioButtonRole || role == kAXCheckBoxRole || role == kAXDisclosureTriangleRole {
                 let enabled = (axCopy(el, kAXEnabledAttribute) as? Bool) ?? true
-                let text = axCollectText(el)
+                var text = axCollectText(el)
+                if text.isEmpty, role == kAXDisclosureTriangleRole, let parent = axCopy(el, kAXParentAttribute) {
+                    text = axCollectText(parent as! AXUIElement, depth: 3)
+                }
                 if enabled, targets.contains(where: { !$0.isEmpty && text.contains($0) }) {
                     if AXUIElementPerformAction(el, kAXPressAction as CFString) == .success {
                         return true

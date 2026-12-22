@@ -329,8 +329,21 @@ public struct ABWorkspaceView: View {
     }
 
     private var measuredResultCurveCard: some View {
-        let report = viewModel.activeProfile?.verificationReport
-            ?? A3SampleAcousticFixtures.makeSampleProfile().verificationReport
+        let profile = viewModel.activeProfile
+            ?? A3SampleAcousticFixtures.makeSampleProfile(intensity: viewModel.selectedIntensity)
+        let report = profile.verificationReport
+        let activePreset = profile.presets[viewModel.selectedIntensity] ?? profile.activePreset
+        let sampleRate = viewModel.currentOutputDevice?.sampleRate ?? profile.deviceBinding.sampleRate
+        let displayMetrics = TierCurveDisplayMetrics.evaluate(
+            report: report,
+            activePreset: activePreset,
+            verifiedIntensity: profile.verifiedIntensity,
+            sampleRate: sampleRate
+        )
+        let afterLegendLabel = displayMetrics.isMeasuredForCurrentTier ? "校准后实测" : "当前档位曲线"
+        let statusSuffix = displayMetrics.isMeasuredForCurrentTier
+            ? "已通过实测验证"
+            : "当前档位曲线（\(viewModel.selectedIntensity.displayName)）"
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .firstTextBaseline) {
@@ -338,21 +351,30 @@ public struct ABWorkspaceView: View {
                     Text(report.flatRoomBypass ? "房间声学本身已很均衡" : "低频轰头明显减弱")
                         .font(DesignTokens.fontCardTitle).foregroundStyle(DesignTokens.textPrimary)
                     if !report.flatRoomBypass {
-                        Text("平顺度提升 \(report.smoothnessImprovementPercent)% · 已通过实测验证")
+                        Text("平顺度提升 \(displayMetrics.smoothnessImprovementPercent)% · \(statusSuffix)")
                             .font(DesignTokens.fontCaptionMedium).monospacedDigit().foregroundStyle(DesignTokens.accentCalibrated)
                     }
                 }
                 Spacer()
                 HStack(spacing: 10) {
                     legendItem(color: DesignTokens.accentBefore, label: "校准前实测")
-                    legendItem(color: DesignTokens.accentCalibrated, label: "校准后实测")
+                    legendItem(color: DesignTokens.accentCalibrated, label: afterLegendLabel)
                 }
             }
 
-            FrequencyCurveView(beforeCurve: report.H_A_avg, afterCurve: report.H_B_est, height: DesignTokens.curveCanvasHeight, showZoneLabels: true)
+            FrequencyCurveView(
+                beforeCurve: report.H_A_avg,
+                afterCurve: displayMetrics.afterCurve,
+                height: DesignTokens.curveCanvasHeight,
+                showZoneLabels: true
+            )
 
             DisclosureGroup(isExpanded: $viewModel.showProCurveDetails) {
-                ProCurveDetailsView(report: report, activePreset: viewModel.activeProfile?.activePreset)
+                ProCurveDetailsView(
+                    report: report,
+                    activePreset: activePreset,
+                    displayMetrics: displayMetrics
+                )
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "chart.xyaxis.line").font(.system(size: 11.5))

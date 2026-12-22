@@ -673,6 +673,7 @@ public actor CalibrationOrchestrator: CalibrationOrchestrating {
         let profile = CalibrationProfile(
             deviceBinding: targetDevice,
             selectedIntensity: intensity,
+            verifiedIntensity: intensity,
             presets: presets,
             micSource: mic.sourceKind,
             measurements: points,

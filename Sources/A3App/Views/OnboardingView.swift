@@ -36,7 +36,7 @@ public struct OnboardingView: View {
                         .foregroundStyle(DesignTokens.textSecondary)
                 }
 
-                Text("只需两步，准备开始校准")
+                Text("开启声音优化权限，准备开始校准")
                     .font(DesignTokens.fontPageTitle)
                     .foregroundStyle(DesignTokens.textPrimary)
 
@@ -48,7 +48,7 @@ public struct OnboardingView: View {
 
             VStack(spacing: DesignTokens.cardSpacing) {
                 permissionCard(
-                    stepNumber: "1",
+                    stepNumber: "必选",
                     icon: "speaker.wave.2.fill",
                     title: "声音优化权限",
                     subtitle: "允许软件接收并优化播放给音箱的声音",
@@ -63,10 +63,10 @@ public struct OnboardingView: View {
                 }
 
                 permissionCard(
-                    stepNumber: "2",
+                    stepNumber: "可选",
                     icon: "mic.fill",
-                    title: "麦克风收音权限",
-                    subtitle: "仅在测音时听取房间声音，不录音、不上传",
+                    title: "麦克风收音权限（可选）",
+                    subtitle: "仅在用本机或连续互通麦测音时需要；手机扫码测音可跳过",
                     isGranted: viewModel.microphoneGranted || viewModel.skippedMacMicrophoneForPhone,
                     grantedText: viewModel.skippedMacMicrophoneForPhone ? "将用手机扫码" : "已就绪",
                     isChecking: viewModel.isCheckingMicrophonePermission,
@@ -174,7 +174,7 @@ public struct OnboardingView: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
-                    Text("步骤 \(stepNumber)")
+                    Text(stepNumber)
                         .font(DesignTokens.fontCaptionMedium)
                         .foregroundStyle(DesignTokens.textSecondary)
                         .monospacedDigit()
@@ -262,19 +262,29 @@ public struct OnboardingView: View {
                             .foregroundStyle(DesignTokens.statusWarning)
                     }
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("系统暂未放行声音权限")
+                        Text(
+                            viewModel.activeProfile != nil
+                                ? "已保留「\(viewModel.boundDeviceName)」的校准方案"
+                                : "系统暂未放行声音权限"
+                        )
                             .font(DesignTokens.fontCaptionMedium)
                             .foregroundStyle(DesignTokens.statusWarning)
-                        Text("还差一步：在系统设置中勾选「A3 声学校准」")
+                        Text(
+                            viewModel.activeProfile != nil
+                                ? "重新放行系统声音权限即可恢复实时校准"
+                                : "还差一步：在系统设置中勾选「A3 声学校准」"
+                        )
                             .font(DesignTokens.fontCardTitle)
                             .foregroundStyle(DesignTokens.textPrimary)
                     }
                 }
 
                 Text(
-                    (viewModel.lastAudioErrorMessage?.isEmpty == false)
-                        ? viewModel.lastAudioErrorMessage!
-                        : "系统目前正在保护音频输出，勾选后就能实时优化你的音箱声音。"
+                    viewModel.activeProfile != nil
+                        ? "已保留「\(viewModel.boundDeviceName)」的校准方案，重新放行系统声音权限即可恢复实时校准，无需重新测音或开启麦克风权限。"
+                        : ((viewModel.lastAudioErrorMessage?.isEmpty == false)
+                            ? viewModel.lastAudioErrorMessage!
+                            : "系统目前正在保护音频输出，勾选后就能实时优化你的音箱声音。")
                 )
                     .font(DesignTokens.fontBody)
                     .foregroundStyle(DesignTokens.textSecondary)

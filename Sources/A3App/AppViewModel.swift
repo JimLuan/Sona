@@ -73,24 +73,45 @@ public final class LiveSystemPermissionProbe: SystemPermissionProbing, @unchecke
                 diagnosticMessage: "未检测到可用音箱输出设备，请连接音箱后重试。"
             )
         }
-        do {
-            try await tap.start(targetOutputDeviceUID: targetUID)
-            let health = await tap.healthSnapshot()
-            await tap.stop()
-            if health.tccSilenceDetected {
-                return AudioCaptureProbeResult(
-                    state: .denied,
-                    diagnosticMessage: "系统音频录制权限尚未放行（检测到静音保护），请在“系统设置 → 隐私与安全性 → 屏幕与系统音频录制”中勾选本应用。"
-                )
+        let maxAttempts = 2
+        var lastError: Error?
+        for attempt in 1...maxAttempts {
+            do {
+                try await tap.start(targetOutputDeviceUID: targetUID)
+                let health = await tap.healthSnapshot()
+                await tap.stop()
+                if health.tccSilenceDetected {
+                    return AudioCaptureProbeResult(
+                        state: .denied,
+                        diagnosticMessage: "系统音频录制权限尚未放行（检测到静音保护），请在“系统设置 → 隐私与安全性 → 屏幕与系统音频录制”中勾选本应用。"
+                    )
+                }
+                return AudioCaptureProbeResult(state: .granted, diagnosticMessage: nil)
+            } catch {
+                await tap.stop()
+                lastError = error
+                let isTransientStartupError: Bool
+                if let audioErr = error as? AudioEngineError {
+                    switch audioErr {
+                    case .ioProcNotDeliveringCallbacks, .deviceStartFailed, .aggregateDeviceCreationFailed:
+                        isTransientStartupError = true
+                    default:
+                        isTransientStartupError = false
+                    }
+                } else {
+                    isTransientStartupError = false
+                }
+                if isTransientStartupError && attempt < maxAttempts {
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    continue
+                }
+                break
             }
-            return AudioCaptureProbeResult(state: .granted, diagnosticMessage: nil)
-        } catch {
-            await tap.stop()
-            return AudioCaptureProbeResult(
-                state: .denied,
-                diagnosticMessage: AppViewModel.friendlyDiagnosticMessage(for: error)
-            )
         }
+        return AudioCaptureProbeResult(
+            state: .denied,
+            diagnosticMessage: AppViewModel.friendlyDiagnosticMessage(for: lastError ?? AudioEngineError.ioProcNotDeliveringCallbacks)
+        )
     }
 }
 
@@ -113,7 +134,8 @@ public final class SimulatedUngrantedPermissionProbe: SystemPermissionProbing, @
 /// Main application view model strictly dependent on AudioEngineProtocols.
 @MainActor
 public final class AppViewModel: ObservableObject {
-    @Published public var appState: AppCalibrationState = .onboardingPermissions
+    @Published public var appState: AppCalibrationState = .emptyUncalibrated
+    @Published public var isBootstrapping: Bool = false
     @Published public var audioCaptureGranted: Bool = false
     @Published public var microphoneGranted: Bool = false
     @Published public var audioCapturePermissionState: PermissionAuthorizationState = .notDetermined
@@ -201,8 +223,26 @@ public final class AppViewModel: ObservableObject {
         self.audioCapturePermissionState = audioCaptureGranted ? .granted : .notDetermined
         self.microphonePermissionState = microphoneGranted ? .granted : .notDetermined
         if let snapshotState = launchConfig.state {
+            self.isBootstrapping = false
             applySnapshotState(snapshotState)
         } else {
+            // Synchronously pre-read saved profile so cold launch never flashes first-run onboarding
+            // before async bootstrap() finishes probing devices and permissions.
+            if let store = profileStore {
+                if store.loadSkippedMacMicrophoneForPhone() {
+                    self.skippedMacMicrophoneForPhone = true
+                }
+                if let saved = try? store.loadProfile() {
+                    self.activeProfile = saved
+                    self.selectedIntensity = saved.selectedIntensity
+                    self.loudnessAlignEnabled = saved.loudnessAlignEnabled
+                    self.autoEnableOnConnect = saved.deviceBinding.autoEnableOnConnect
+                    self.appState = audioCaptureGranted
+                        ? .activeABPreview(isCalibratedB: true, intensity: saved.selectedIntensity)
+                        : .silentTapRecovery
+                }
+            }
+            self.isBootstrapping = (permissionProbe != nil)
             startOrchestratorProgressMonitoring()
         }
     }
@@ -221,7 +261,13 @@ public final class AppViewModel: ObservableObject {
     }
 
     public var isOnboardingReady: Bool {
-        audioCaptureGranted && (microphoneGranted || skippedMacMicrophoneForPhone)
+        audioCaptureGranted
+    }
+
+    public var activeDisplayMetrics: TierCurveDisplayMetrics? {
+        guard let profile = activeProfile else { return nil }
+        let sampleRate = currentOutputDevice?.sampleRate ?? profile.deviceBinding.sampleRate
+        return profile.displayMetrics(for: selectedIntensity, sampleRate: sampleRate)
     }
 
     public var hasContinuityIPhone: Bool {
@@ -255,6 +301,7 @@ public final class AppViewModel: ObservableObject {
 
     public func bootstrap() async {
         guard launchConfig.state == nil else { return }
+        defer { isBootstrapping = false }
         await refreshDevices()
         if let store = profileStore {
             if store.loadSkippedMacMicrophoneForPhone() {
@@ -270,14 +317,17 @@ public final class AppViewModel: ObservableObject {
         if permissionProbe != nil {
             await refreshPermissions(autoAdvance: false)
         }
-        if !isOnboardingReady {
-            appState = .onboardingPermissions
+        if !audioCaptureGranted {
+            appState = (activeProfile != nil) ? .silentTapRecovery : .onboardingPermissions
             startDeviceMonitoring()
             return
         }
         if activeProfile == nil {
             appState = .emptyUncalibrated
         } else {
+            if case .silentTapRecovery = appState {
+                appState = .bypassedOriginal
+            }
             await reconcileActiveDeviceAndProfile()
         }
         startDeviceMonitoring()
@@ -300,7 +350,8 @@ public final class AppViewModel: ObservableObject {
         microphonePermissionState = micState
         microphoneGranted = (micState == .granted)
 
-        let audioResult = await probe.probeAudioCaptureAccess(targetOutputDeviceUID: currentOutputDevice?.uid)
+        let probeTargetUID = currentOutputDevice?.uid ?? availableOutputDevices.first?.uid
+        let audioResult = await probe.probeAudioCaptureAccess(targetOutputDeviceUID: probeTargetUID)
         audioCapturePermissionState = audioResult.state
         audioCaptureGranted = (audioResult.state == .granted)
 
@@ -673,7 +724,8 @@ public final class AppViewModel: ObservableObject {
             let micState = probe.microphoneAuthorizationState()
             microphonePermissionState = micState
             microphoneGranted = (micState == .granted)
-            let audioResult = await probe.probeAudioCaptureAccess(targetOutputDeviceUID: currentOutputDevice?.uid)
+            let probeTargetUID = currentOutputDevice?.uid ?? availableOutputDevices.first?.uid
+            let audioResult = await probe.probeAudioCaptureAccess(targetOutputDeviceUID: probeTargetUID)
             audioCapturePermissionState = audioResult.state
             audioCaptureGranted = (audioResult.state == .granted)
             if !audioCaptureGranted {
@@ -809,6 +861,31 @@ public final class AppViewModel: ObservableObject {
             wizardStatusText = simMessage
             appState = .wizard(step: .environmentCheck, issue: simIssue)
             return
+        }
+
+        if selectedMicSource != .lanPhoneWeb, !microphoneGranted, launchConfig.state == nil, let probe = permissionProbe {
+            let micState = probe.microphoneAuthorizationState()
+            if micState == .granted {
+                microphonePermissionState = .granted
+                microphoneGranted = true
+            } else if micState == .notDetermined {
+                let updated = await probe.requestMicrophoneAccess()
+                microphonePermissionState = updated
+                microphoneGranted = (updated == .granted)
+            } else {
+                microphonePermissionState = micState
+                microphoneGranted = false
+            }
+            guard token == wizardSessionToken else { return }
+            if !microphoneGranted {
+                isWizardBusy = false
+                wizardProgress = 0.0
+                let msg = "尚未开启麦克风权限，请前往“系统设置 → 隐私与安全性 → 麦克风”开启本应用，或返回切换手机扫码收音。"
+                lastAudioErrorMessage = msg
+                wizardStatusText = msg
+                appState = .wizard(step: .environmentCheck, issue: .micSilent)
+                return
+            }
         }
 
         do {

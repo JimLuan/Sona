@@ -108,7 +108,7 @@ public struct WizardView: View {
             let isLanDisconnected = viewModel.selectedMicSource == .lanPhoneWeb
                 && !(viewModel.lanSessionInfo?.isClientConnected ?? false)
                 && viewModel.launchConfig.state == nil
-            let isMacMicUnauthorized = viewModel.selectedMicSource == .builtInMac
+            let isMacMicUnauthorized = viewModel.selectedMicSource != .lanPhoneWeb
                 && !viewModel.microphoneGranted
                 && viewModel.launchConfig.state == nil
 

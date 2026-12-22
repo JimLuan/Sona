@@ -297,19 +297,41 @@ public struct FrequencyCurveView: View {
 public struct ProCurveDetailsView: View {
     public let report: ClosedLoopVerificationReport
     public let activePreset: FilterPreset?
+    public let displayMetrics: TierCurveDisplayMetrics
 
-    public init(report: ClosedLoopVerificationReport, activePreset: FilterPreset?) {
+    public init(
+        report: ClosedLoopVerificationReport,
+        activePreset: FilterPreset?,
+        displayMetrics: TierCurveDisplayMetrics? = nil,
+        verifiedIntensity: CalibrationIntensity = .standard,
+        sampleRate: Double = 48_000.0
+    ) {
         self.report = report
         self.activePreset = activePreset
+        self.displayMetrics = displayMetrics ?? TierCurveDisplayMetrics.evaluate(
+            report: report,
+            activePreset: activePreset,
+            verifiedIntensity: verifiedIntensity,
+            sampleRate: sampleRate
+        )
     }
 
     public var body: some View {
         let scale = FrequencyCurvePlotScale.compute(
             beforeCurve: report.H_A_avg,
-            afterCurve: report.H_B_est,
+            afterCurve: displayMetrics.afterCurve,
             minimumHalfSpanDB: 12.0
         )
         let spanLabel = String(format: "%.0f / %+.0f dB", scale.minDB, scale.maxDB)
+        let badgeLabel: String = {
+            if displayMetrics.isMeasuredForCurrentTier {
+                return "闭环复测 \(report.convergedRounds) 轮 · 校准后实测"
+            }
+            if let tierName = activePreset?.intensity.displayName {
+                return "当前档位曲线（\(tierName)）"
+            }
+            return "当前档位曲线"
+        }()
 
         VStack(alignment: .leading, spacing: 12) {
             // Full log-axis + relative dB grid chart
@@ -319,7 +341,7 @@ public struct ProCurveDetailsView: View {
                         .font(DesignTokens.fontCaptionMedium)
                         .foregroundStyle(DesignTokens.textSecondary)
                     Spacer()
-                    Text("闭环复测 \(report.convergedRounds) 轮")
+                    Text(badgeLabel)
                         .font(DesignTokens.fontCaption)
                         .monospacedDigit()
                         .foregroundStyle(DesignTokens.accentCalibrated)
@@ -351,15 +373,15 @@ public struct ProCurveDetailsView: View {
             HStack(spacing: 12) {
                 metricPill(
                     title: "主峰削减",
-                    value: String(format: "%.1f dB @ %.0f Hz", report.effectivePeakReductionDB, report.primaryPeakFrequencyHz)
+                    value: String(format: "%.1f dB @ %.0f Hz", displayMetrics.effectivePeakReductionDB, report.primaryPeakFrequencyHz)
                 )
                 metricPill(
                     title: "低频标准差",
-                    value: String(format: "%.1f → %.1f dB", report.stdDevBeforeDB, report.stdDevAfterDB)
+                    value: String(format: "%.1f → %.1f dB", report.stdDevBeforeDB, displayMetrics.stdDevAfterDB)
                 )
                 metricPill(
                     title: "中高频偏移",
-                    value: String(format: "%.2f dB", report.midHighDeltaDB)
+                    value: String(format: "%.2f dB", displayMetrics.midHighDeltaDB)
                 )
             }
 
@@ -479,7 +501,7 @@ public struct ProCurveDetailsView: View {
             lineWidth: 1.5
         )
         context.stroke(
-            curvePath(report.H_B_est, sanitizeAgainst: report.H_A_avg),
+            curvePath(displayMetrics.afterCurve, sanitizeAgainst: report.H_A_avg),
             with: .color(DesignTokens.accentCalibrated),
             lineWidth: 2.0
         )
