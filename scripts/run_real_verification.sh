@@ -270,8 +270,7 @@ summary = {
     "missing_or_empty_screenshots": missing_or_empty_screenshots,
     "scenarios": scenarios,
 }
-out_json.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "
-", encoding="utf-8")
+out_json.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 L3DPY
 
 L3D_ELAPSED=$(python3 -c "import time; print(f'{time.time() - $L3D_START:.3f}')")

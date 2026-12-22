@@ -590,4 +590,116 @@ struct CalibrationOrchestratorTests {
             Issue.record("Unexpected error: \(error)")
         }
     }
+
+    @Test("CalibrationOrchestrator does not falsely flag .outputNotReady when outputPeak drops to 0 after nonZeroBuffers incremented")
+    func environmentCheckAcceptsIncrementedNonZeroBuffersWhenInstantaneousPeakIsZero() async throws {
+        final class ZeroTailPeakDSPController: RealtimeDSPControlling, @unchecked Sendable {
+            struct State: Sendable {
+                var totalBuffers: UInt64 = 50
+                var nonZeroBuffers: UInt64 = 10
+                var outputPeak: Float = 0.0
+                var lastInjectionLoop: Bool?
+                var stopInjectionCount: Int = 0
+                var simulateBufferProgress: Bool = true
+            }
+
+            let lock = OSAllocatedUnfairLock(initialState: State())
+
+            func updateSampleRate(_ sampleRate: Double) {}
+            func applyPreset(_ preset: FilterPreset, sampleRate: Double) -> Bool { true }
+            func setABMode(calibratedB: Bool) {}
+            func setLoudnessAlign(enabled: Bool) {}
+
+            func startInjection(samples: [Float], channels: Int, loop: Bool) {
+                lock.withLock { state in
+                    state.lastInjectionLoop = loop
+                    if state.simulateBufferProgress {
+                        // Simulate real hardware: buffers advance with non-zero playback,
+                        // but instantaneous outputPeak happens to read 0.0 right as mic.record returns.
+                        state.totalBuffers += 80
+                        state.nonZeroBuffers += 75
+                        state.outputPeak = 0.0
+                    } else {
+                        state.totalBuffers += 80
+                        state.outputPeak = 0.0
+                    }
+                }
+            }
+
+            func stopInjection() {
+                lock.withLock { $0.stopInjectionCount += 1 }
+            }
+
+            func readTelemetry() -> TapHealthSnapshot {
+                let s = lock.withLock { $0 }
+                return TapHealthSnapshot(
+                    isRunning: true,
+                    tccSilenceDetected: false,
+                    totalBuffers: s.totalBuffers,
+                    nonZeroBuffers: s.nonZeroBuffers,
+                    consecutiveZeroBuffers: 0,
+                    inputPeak: 0.0,
+                    outputPeak: s.outputPeak,
+                    publishedGeneration: 1,
+                    consumedGeneration: 1,
+                    sampleRate: 48_000.0
+                )
+            }
+
+            func resetStates() {}
+        }
+
+        final class StubTapController: ProcessTapControlling, @unchecked Sendable {
+            var isRunning: Bool { get async { true } }
+            var activeDeviceUID: String? { get async { "stub-output-uid" } }
+            func start(targetOutputDeviceUID: String) async throws {}
+            func stop() async {}
+            func healthSnapshot() async -> TapHealthSnapshot {
+                TapHealthSnapshot(
+                    isRunning: true,
+                    tccSilenceDetected: false,
+                    totalBuffers: 130,
+                    nonZeroBuffers: 85,
+                    consecutiveZeroBuffers: 0,
+                    inputPeak: 0.0,
+                    outputPeak: 0.0,
+                    publishedGeneration: 1,
+                    consumedGeneration: 1,
+                    sampleRate: 48_000.0
+                )
+            }
+        }
+
+        let dsp = ZeroTailPeakDSPController()
+        let tap = StubTapController()
+        final class AudibleCheckMic: AudioCaptureProvider, @unchecked Sendable {
+            let sourceKind: MicSourceKind = .builtInMac
+            var displayName: String { "AudibleCheckMic" }
+            func prepare() async throws {}
+            func record(durationSeconds: Double, phase: LanMicPhase) async throws -> CapturedAudioBuffer {
+                let count = max(1, Int(durationSeconds * 48_000.0))
+                // -60 dBFS quiet ambient floor during noiseCheck; -20 dBFS audible pink noise during levelCheck
+                let amp: Float = (phase == .noiseCheck) ? 0.001 : 0.1
+                let samples = (0..<count).map { i in amp * sin(Float(i) * 0.05) }
+                return CapturedAudioBuffer(samples: samples, sampleRate: 48_000.0, sourceKind: .builtInMac, compensationApplied: true)
+            }
+            func currentInputLevelDBFS() async -> Double { -20.0 }
+            func stop() async {}
+        }
+        let mic = AudibleCheckMic()
+
+        let orchestrator = CalibrationOrchestrator(dspController: dsp, tapController: tap)
+        let result = try await orchestrator.runEnvironmentCheck(mic: mic)
+        #expect(result.passed == true)
+        #expect(result.issue == nil)
+        let state = dsp.lock.withLock { $0 }
+        #expect(state.lastInjectionLoop == true)
+        #expect(state.stopInjectionCount >= 2)
+
+        // Contrast: when nonZeroBuffers does NOT increment and outputPeak stays 0.0, still flags .outputNotReady
+        dsp.lock.withLock { $0.simulateBufferProgress = false }
+        let silentResult = try await orchestrator.runEnvironmentCheck(mic: mic)
+        #expect(silentResult.passed == false)
+        #expect(silentResult.issue == .outputNotReady)
+    }
 }

@@ -449,7 +449,10 @@ public actor CalibrationOrchestrator: CalibrationOrchestrating {
             sampleRate: playbackSR
         )
         try verifyOutputEngineLive()
-        dspController.startInjection(samples: pinkNoise, channels: 1, loop: false)
+        let baselineTelemetry = dspController.readTelemetry()
+        let baselineNonZeroBuffers = baselineTelemetry.nonZeroBuffers
+        let baselineTotalBuffers = baselineTelemetry.totalBuffers
+        dspController.startInjection(samples: pinkNoise, channels: 1, loop: true)
         defer { dspController.stopInjection() }
 
         let levelBuffer = try await mic.record(durationSeconds: A3Constants.levelCheckDurationSeconds, phase: .levelCheck)
@@ -458,7 +461,10 @@ public actor CalibrationOrchestrator: CalibrationOrchestrating {
         let peakDB = analyzer.measurePeakDBFS(levelBuffer)
         let deltaDB = peakDB - noiseFloorDB
         let outputTelemetry = dspController.readTelemetry()
-        let outputSilentAtTap = (tapController != nil) && (outputTelemetry.outputPeak < 1e-4)
+        let buffersProgressed = outputTelemetry.totalBuffers >= baselineTotalBuffers
+        let producedNonZeroOutput = (buffersProgressed && outputTelemetry.nonZeroBuffers > baselineNonZeroBuffers)
+            || (outputTelemetry.outputPeak >= 1e-4)
+        let outputSilentAtTap = (tapController != nil) && !producedNonZeroOutput
         let noAcousticRise = (peakDB < -33.0) && (deltaDB < 3.0)
 
         let (issue, status): (AudioEnvironmentIssue?, String)
