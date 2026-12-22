@@ -459,13 +459,20 @@ public actor CalibrationOrchestrator: CalibrationOrchestrating {
         try checkCancelled()
 
         let peakDB = analyzer.measurePeakDBFS(levelBuffer)
+        let playbackRMSDB = SignalQualityGate.rmsDBFS(levelBuffer.samples)
         let deltaDB = peakDB - noiseFloorDB
+        let rmsRiseDB = playbackRMSDB - noiseFloorDB
         let outputTelemetry = dspController.readTelemetry()
         let buffersProgressed = outputTelemetry.totalBuffers >= baselineTotalBuffers
         let producedNonZeroOutput = (buffersProgressed && outputTelemetry.nonZeroBuffers > baselineNonZeroBuffers)
             || (outputTelemetry.outputPeak >= 1e-4)
         let outputSilentAtTap = (tapController != nil) && !producedNonZeroOutput
         let noAcousticRise = (peakDB < -33.0) && (deltaDB < 3.0)
+        // SNR-aware low-volume check: below -42 dBFS is always too weak; between -42 and -33 dBFS,
+        // allow quiet-room captures when both sustained RMS rise (>= 15 dB) and peak rise (>= 22 dB)
+        // above ambient noise floor confirm clear physical acoustic coupling.
+        let hasClearAcousticRise = (rmsRiseDB >= 15.0) && (deltaDB >= 22.0)
+        let isVolumeTooLow = (peakDB < -42.0) || (peakDB < -33.0 && !hasClearAcousticRise)
 
         let (issue, status): (AudioEnvironmentIssue?, String)
         if peakDB >= -0.5 {
@@ -474,7 +481,7 @@ public actor CalibrationOrchestrator: CalibrationOrchestrating {
         } else if outputSilentAtTap || noAcousticRise {
             issue = .outputNotReady
             status = "音箱音频输出未就绪或未检测到发声，请检查音箱音量、静音状态与系统音频权限"
-        } else if peakDB < -33.0 {
+        } else if isVolumeTooLow {
             issue = .volumeTooLow
             status = "音箱声音偏小，请适当调大音量后再测"
         } else {

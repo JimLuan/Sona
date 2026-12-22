@@ -362,8 +362,8 @@ struct AppViewModelStateMachineTests {
         #expect(!silentOutResult.passed)
         #expect(silentOutResult.issue == .outputNotReady)
 
-        // Real audible rise (-60 dB -> -36 dB, delta = +24 dB) but still < -33 dB => .volumeTooLow
-        let quietOutResult = try await orch.runEnvironmentCheck(mic: FixedMic(noiseDB: -60, playDB: -36))
+        // Real audible rise (-60 dB -> -45 dB, delta = +15 dB) but below -42 dB floor => .volumeTooLow
+        let quietOutResult = try await orch.runEnvironmentCheck(mic: FixedMic(noiseDB: -60, playDB: -45))
         #expect(!quietOutResult.passed)
         #expect(quietOutResult.issue == .volumeTooLow)
     }
