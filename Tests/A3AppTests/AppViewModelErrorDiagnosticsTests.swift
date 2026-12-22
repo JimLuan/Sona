@@ -61,7 +61,7 @@ struct AppViewModelErrorDiagnosticsTests {
 
         await vm.beginEnvironmentCheck()
 
-        #expect(vm.appState == .wizard(step: .environmentCheck, issue: .loopbackMismatch))
+        #expect(vm.appState == .wizard(step: .environmentCheck, issue: .outputNotReady))
         #expect(vm.lastAudioErrorMessage != nil)
         #expect(vm.lastAudioErrorMessage?.contains("屏幕与系统音频录制") == true)
         #expect(vm.wizardStatusText == vm.lastAudioErrorMessage)
@@ -88,7 +88,7 @@ struct AppViewModelErrorDiagnosticsTests {
             AudioEngineError.deviceStartFailed(-10868),
             selectedMicSource: .builtInMac
         )
-        #expect(tapFail.0 == .loopbackMismatch)
+        #expect(tapFail.0 == .outputNotReady)
         #expect(tapFail.1.contains("音箱音频通道启动失败"))
     }
 

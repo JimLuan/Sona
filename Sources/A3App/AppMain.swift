@@ -196,6 +196,9 @@ public struct RootContentView: View {
         .sheet(isPresented: $viewModel.showSettingsSheet) { SettingsSheetView(viewModel: viewModel) }
         .sheet(isPresented: $viewModel.showHelpSheet) { HelpPermissionsSheetView(viewModel: viewModel) }
         .task { await viewModel.bootstrap() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            Task { await viewModel.handleApplicationDidBecomeActive() }
+        }
     }
 }
 
@@ -203,27 +206,50 @@ public struct RootContentView: View {
 /// Normal launches wire concrete `AudioEngine` implementations; deterministic `--snapshot-state`
 /// launches intentionally bypass hardware taps, servers, and storage so UI snapshots remain pure.
 public enum A3AppDependencyAssembly {
+    static func parseCLIValue(_ flag: String, arguments: [String] = CommandLine.arguments) -> String? {
+        guard let idx = arguments.firstIndex(of: flag), idx + 1 < arguments.count else { return nil }
+        return arguments[idx + 1]
+    }
+
+    static func isolatedDefaultsSuiteName(for directoryURL: URL) -> String {
+        var hash: UInt64 = 14695981039346656037
+        for byte in directoryURL.standardizedFileURL.path.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1099511628211
+        }
+        return "\(AudioEngineConstants.bundleIdentifier).isolated.\(String(hash, radix: 16))"
+    }
+
     @MainActor
     public static func makeViewModel(
         launchConfig: SnapshotLaunchConfig = .parse(),
         profileBaseDirectoryURL: URL? = nil,
         userDefaultsSuiteName: String? = nil,
         tlsStorageDirectory: URL? = nil,
-        cleanUninstaller: CleanUninstaller? = nil
+        cleanUninstaller: CleanUninstaller? = nil,
+        permissionProbe: (any SystemPermissionProbing)? = nil,
+        arguments: [String] = CommandLine.arguments
     ) -> AppViewModel {
         if launchConfig.state != nil {
             return AppViewModel(launchConfig: launchConfig)
         }
 
+        let cliProfileDir = parseCLIValue("--profile-dir", arguments: arguments).map {
+            URL(fileURLWithPath: $0, isDirectory: true)
+        }
+        let resolvedProfileDir = profileBaseDirectoryURL ?? cliProfileDir
         let resolvedSuiteName = userDefaultsSuiteName
             ?? cleanUninstaller?.userDefaultsSuiteName
+            ?? (cliProfileDir.map { isolatedDefaultsSuiteName(for: $0) })
             ?? AudioEngineConstants.bundleIdentifier
+        let resolvedTLSDir = tlsStorageDirectory ?? cliProfileDir?.appendingPathComponent("tls", isDirectory: true)
+
         let dspEngine = try? RealtimeDSPEngine()
         let tapController = dspEngine.map { ProcessTapController(dspEngine: $0) }
         let deviceMonitor = OutputDeviceMonitor()
-        let lanMicServer = LanWebMicServer(tlsStorageDirectory: tlsStorageDirectory)
+        let lanMicServer = LanWebMicServer(tlsStorageDirectory: resolvedTLSDir)
         let profileStore = ProfileStore(
-            baseDirectoryURL: profileBaseDirectoryURL,
+            baseDirectoryURL: resolvedProfileDir,
             userDefaultsSuiteName: resolvedSuiteName
         )
         let orchestrator = dspEngine.map {
@@ -234,9 +260,15 @@ public enum A3AppDependencyAssembly {
             )
         }
         let uninstaller = cleanUninstaller ?? CleanUninstaller(
-            appSupportURL: profileBaseDirectoryURL,
+            appSupportURL: resolvedProfileDir,
             userDefaultsSuiteName: resolvedSuiteName
         )
+        let simulateUngranted = arguments.contains("--gui-e2e-simulate-ungranted")
+        let resolvedProbe: any SystemPermissionProbing = permissionProbe
+            ?? (simulateUngranted ? SimulatedUngrantedPermissionProbe() : LiveSystemPermissionProbe(tapController: tapController))
+        let simulatedEnvIssue = parseCLIValue("--gui-e2e-simulate-env-issue", arguments: arguments)
+            .flatMap { AudioEnvironmentIssue(rawValue: $0) }
+
         let captureFactory: @Sendable (MicSourceKind, AudioDeviceDescriptor?) -> any AudioCaptureProvider = { kind, descriptor in
             switch kind {
             case .lanPhoneWeb:
@@ -263,6 +295,8 @@ public enum A3AppDependencyAssembly {
             orchestrator: orchestrator,
             captureProviderFactory: captureFactory,
             cleanUninstaller: uninstaller,
+            permissionProbe: resolvedProbe,
+            simulatedEnvironmentIssue: simulatedEnvIssue,
             launchConfig: launchConfig
         )
     }
@@ -308,6 +342,12 @@ final class A3AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if let guiOutDir = LiveGUIEndToEndRunner.parseOutputDir(), let window = mainWindow {
                 LiveGUIEndToEndRunner.run(window: window, viewModel: viewModel, outputDir: guiOutDir)
             }
+        }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        Task { @MainActor in
+            await viewModel.handleApplicationDidBecomeActive()
         }
     }
 
@@ -480,6 +520,8 @@ extension AppViewModel {
         let sampleProfile = A3SampleAcousticFixtures.makeSampleProfile()
         audioCaptureGranted = (state != .onboarding)
         microphoneGranted = (state != .onboarding)
+        audioCapturePermissionState = audioCaptureGranted ? .granted : .notDetermined
+        microphonePermissionState = microphoneGranted ? .granted : .notDetermined
 
         switch state {
         case .onboarding:

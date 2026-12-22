@@ -1,6 +1,6 @@
-import ApplicationServices
 import AcousticDSP
 import AppKit
+import ApplicationServices
 import AudioEngine
 import Foundation
 
@@ -16,6 +16,8 @@ public struct LiveGUIStepRecord: Codable, Sendable {
 
 public struct LiveGUIEndToEndReport: Codable, Sendable {
     public let timestamp: String
+    public let scenario: String
+    public let status: String // "passed" | "failed" | "blocked_tcc"
     public let overallPassed: Bool
     public let outputDevice: String
     public let outputSampleRateHz: Double
@@ -41,13 +43,40 @@ enum LiveGUIEndToEndRunner {
         return FileManager.default.currentDirectoryPath + "/dist/gui-e2e"
     }
 
+    static func parseScenario(arguments: [String] = CommandLine.arguments) -> String {
+        if let idx = arguments.firstIndex(of: "--gui-e2e-scenario"), idx + 1 < arguments.count {
+            return arguments[idx + 1]
+        }
+        return "matrix1_authorized_calibration"
+    }
+
+    static func parseReportFilename(arguments: [String] = CommandLine.arguments) -> String {
+        if let idx = arguments.firstIndex(of: "--gui-e2e-report-name"), idx + 1 < arguments.count {
+            return arguments[idx + 1]
+        }
+        return "live-gui-e2e-report.json"
+    }
+
     static func run(window: NSWindow, viewModel: AppViewModel, outputDir: String) {
+        let scenario = parseScenario()
+        let reportFilename = parseReportFilename()
         Task { @MainActor in
-            let report = await executeFlow(window: window, viewModel: viewModel, outputDir: outputDir)
+            let report: LiveGUIEndToEndReport
+            switch scenario {
+            case "matrix2_reentry_and_cancel":
+                report = await executeMatrix2ReentryAndCancel(window: window, viewModel: viewModel, outputDir: outputDir)
+            case "matrix3_ungranted_onboarding":
+                report = await executeMatrix3UngrantedOnboarding(window: window, viewModel: viewModel, outputDir: outputDir)
+            case "matrix3_env_issue_recovery":
+                report = await executeMatrix3EnvIssueRecovery(window: window, viewModel: viewModel, outputDir: outputDir)
+            default:
+                report = await executeMatrix1AuthorizedCalibration(window: window, viewModel: viewModel, outputDir: outputDir)
+            }
+
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             if let data = try? encoder.encode(report) {
-                let jsonURL = URL(fileURLWithPath: outputDir).appendingPathComponent("live-gui-e2e-report.json")
+                let jsonURL = URL(fileURLWithPath: outputDir).appendingPathComponent(reportFilename)
                 try? data.write(to: jsonURL)
                 if let text = String(data: data, encoding: .utf8) {
                     print(text)
@@ -55,20 +84,25 @@ enum LiveGUIEndToEndRunner {
                 }
             }
             await viewModel.restoreOriginalSound()
-            try? await Task.sleep(for: .milliseconds(300))
+            try? await Task.sleep(for: .milliseconds(250))
+            if report.status == "blocked_tcc" {
+                exit(2)
+            }
             exit(report.overallPassed ? 0 : 1)
         }
     }
 
-    private static func executeFlow(window: NSWindow, viewModel: AppViewModel, outputDir: String) async -> LiveGUIEndToEndReport {
-        let fm = FileManager.default
-        try? fm.createDirectory(atPath: outputDir, withIntermediateDirectories: true)
+    // MARK: - Matrix 1 (AC-01 ~ AC-07): Authorized Cold Start Auto-Skip -> Full Real Calibration -> A/B & Tiers
 
+    private static func executeMatrix1AuthorizedCalibration(
+        window: NSWindow,
+        viewModel: AppViewModel,
+        outputDir: String
+    ) async -> LiveGUIEndToEndReport {
+        try? FileManager.default.createDirectory(atPath: outputDir, withIntermediateDirectories: true)
         var steps: [LiveGUIStepRecord] = []
         var failureReason: String?
         let iso = ISO8601DateFormatter().string(from: Date())
-
-
 
         func recordStep(
             name: String,
@@ -95,144 +129,142 @@ enum LiveGUIEndToEndRunner {
             ))
         }
 
-        // Wait for initial SwiftUI layout & device discovery
+        // AC-01: Cold start with empty --profile-dir on authorized host must auto-skip onboarding -> .emptyUncalibrated
         let tLaunch = CFAbsoluteTimeGetCurrent()
-        try? await Task.sleep(for: .milliseconds(900))
+        let settled = await waitUntil(timeout: 6.0) {
+            if case .emptyUncalibrated = viewModel.appState { return true }
+            if case .onboardingPermissions = viewModel.appState {
+                return !viewModel.isCheckingAudioCapturePermission && !viewModel.isCheckingMicrophonePermission && viewModel.currentOutputDevice != nil
+            }
+            return false
+        }
+        try? await Task.sleep(for: .milliseconds(500))
         let outDev = viewModel.currentOutputDevice
         let inDev = viewModel.availableInputDevices.first(where: { $0.isDefault }) ?? viewModel.availableInputDevices.first
+
+        let isAutoSkippedToEmpty: Bool
+        if case .emptyUncalibrated = viewModel.appState { isAutoSkippedToEmpty = true } else { isAutoSkippedToEmpty = false }
+
+        if !isAutoSkippedToEmpty && (!viewModel.audioCaptureGranted || !viewModel.microphoneGranted) {
+            recordStep(
+                name: "AC-01_authorized_cold_start_skip",
+                button: nil,
+                file: "01_authorized_cold_empty.png",
+                t0: tLaunch,
+                passed: false,
+                detail: "TCC not granted on host (audioCapture=\(viewModel.audioCaptureGranted), mic=\(viewModel.microphoneGranted), state=\(viewModel.appState))"
+            )
+            return LiveGUIEndToEndReport(
+                timestamp: iso,
+                scenario: "matrix1_authorized_calibration",
+                status: "blocked_tcc",
+                overallPassed: false,
+                outputDevice: outDev?.name ?? "unknown",
+                outputSampleRateHz: outDev?.sampleRate ?? 0,
+                inputDevice: inDev?.name ?? "unknown",
+                inputSampleRateHz: inDev?.sampleRate ?? 0,
+                steps: steps,
+                solvedFilterCount: 0,
+                measuredPointCount: 0,
+                verificationSummary: nil,
+                tapNonZeroBuffers: 0,
+                tapFormatErrorCount: 0,
+                tapOutputPeak: 0,
+                failureReason: "BLOCKED_TCC: audioCapture=\(viewModel.audioCaptureGranted), mic=\(viewModel.microphoneGranted)"
+            )
+        }
+
+        let ac01OK = settled && isAutoSkippedToEmpty && viewModel.audioCaptureGranted && viewModel.microphoneGranted && window.isVisible
         recordStep(
-            name: "01_launch_real_window",
+            name: "AC-01_authorized_cold_start_skip",
             button: nil,
-            file: "01_initial_window.png",
+            file: "01_authorized_cold_empty.png",
             t0: tLaunch,
-            passed: window.isVisible && window.frame.width >= 400,
-            detail: "Real NSWindow visible (\(Int(window.frame.width))x\(Int(window.frame.height))), state=\(viewModel.appState)"
+            passed: ac01OK,
+            detail: "autoSkipped=\(isAutoSkippedToEmpty), audioGranted=\(viewModel.audioCaptureGranted), micGranted=\(viewModel.microphoneGranted), state=\(viewModel.appState)"
         )
 
-        // If on onboarding screen, click the real "去授权" buttons (audio capture + microphone) and "下一步" if needed
-        if case .onboardingPermissions = viewModel.appState {
-            let tOnb = CFAbsoluteTimeGetCurrent()
-            var pressedLabels: [String] = []
-            for _ in 0..<3 {
-                if case .onboardingPermissions = viewModel.appState {
-                    if pressButton(in: window, matchingAny: ["去授权"]) {
-                        pressedLabels.append("去授权")
-                        try? await Task.sleep(for: .milliseconds(900))
-                    } else if pressButton(in: window, matchingAny: ["下一步"]) {
-                        pressedLabels.append("下一步")
-                        try? await Task.sleep(for: .milliseconds(700))
-                    } else {
-                        break
-                    }
-                } else {
-                    break
-                }
-            }
-            let leftOnboarding = await waitUntil(timeout: 5.0) {
-                if case .onboardingPermissions = viewModel.appState { return false }
-                return true
-            }
-            try? await Task.sleep(for: .milliseconds(400))
-            recordStep(
-                name: "01b_onboarding_permissions",
-                button: pressedLabels.joined(separator: " -> "),
-                file: "01b_after_onboarding.png",
-                t0: tOnb,
-                passed: !pressedLabels.isEmpty && leftOnboarding,
-                detail: "pressed=\(pressedLabels), audioGranted=\(viewModel.audioCaptureGranted), micGranted=\(viewModel.microphoneGranted), newState=\(viewModel.appState)"
-            )
-        }
-
-        if case .onboardingPermissions = viewModel.appState {
-            return LiveGUIEndToEndReport(
-                timestamp: iso, overallPassed: false,
-                outputDevice: outDev?.name ?? "unknown", outputSampleRateHz: outDev?.sampleRate ?? 0,
-                inputDevice: inDev?.name ?? "unknown", inputSampleRateHz: inDev?.sampleRate ?? 0,
-                steps: steps, solvedFilterCount: 0, measuredPointCount: 0,
-                verificationSummary: dumpAXTree(in: window),
-                tapNonZeroBuffers: 0, tapFormatErrorCount: 0, tapOutputPeak: 0,
-                failureReason: failureReason
-            )
-        }
-
-        // Step 2: Enter calibration wizard by clicking "开始一键校准" or "重新校准" 
-        let tStartWiz = CFAbsoluteTimeGetCurrent()
-        let startBtn = pressButton(in: window, matchingAny: ["开始一键校准", "重新校准"])
-        let enteredSelectMic = await waitUntil(timeout: 5.0) {
+        // AC-02: Click "开始一键校准" -> Click "Mac 麦克风"
+        let tWiz = CFAbsoluteTimeGetCurrent()
+        let pressedStart = ac01OK ? pressButton(in: window, matchingAny: ["开始一键校准"]) : false
+        let reachedSelectMic = pressedStart ? await waitUntil(timeout: 5.0) {
             if case .wizard(step: .selectMic, _) = viewModel.appState { return true }
             return false
-        }
-        try? await Task.sleep(for: .milliseconds(400))
-        // Click "Mac 麦克风"
-        let selectedMacMic = pressButton(in: window, matchingAny: ["Mac 麦克风"])
-        try? await Task.sleep(for: .milliseconds(500))
+        } : false
+        try? await Task.sleep(for: .milliseconds(350))
+        let pressedMacMic = reachedSelectMic ? pressButton(in: window, matchingAny: ["Mac 麦克风"]) : false
+        try? await Task.sleep(for: .milliseconds(350))
+        let ac02OK = pressedStart && reachedSelectMic && pressedMacMic && viewModel.selectedMicSource == .builtInMac
         recordStep(
-            name: "02_wizard_select_mac_mic",
-            button: "开始一键校准/重新校准 -> Mac 麦克风",
-            file: "02_wizard_select_mic.png",
-            t0: tStartWiz,
-            passed: startBtn && enteredSelectMic && selectedMacMic && viewModel.selectedMicSource == .builtInMac,
-            detail: "startBtn=\(startBtn), enteredSelectMic=\(enteredSelectMic), selectedMacMic=\(selectedMacMic), mic=\(viewModel.selectedMicSource)"
+            name: "AC-02_wizard_select_mac_mic",
+            button: "开始一键校准 -> Mac 麦克风",
+            file: "02_wizard_select_mac_mic.png",
+            t0: tWiz,
+            passed: ac02OK,
+            detail: "pressedStart=\(pressedStart), pressedMacMic=\(pressedMacMic), selectedMic=\(viewModel.selectedMicSource)"
         )
 
-        // Step 3: Click "开始安静度与音量体检" (real audible pink noise + real mic capture)
+        // AC-03: Click "开始安静度与音量体检" -> real pink noise playback + real mic capture -> .measuringPoint(.center)
         let tEnv = CFAbsoluteTimeGetCurrent()
-        let pressedEnv = pressButton(in: window, matchingAny: ["开始安静度与音量体检", "手机已开启收音，开始体检"])
-        let reachedCenter = await waitUntil(timeout: 15.0) {
+        let pressedEnv = ac02OK ? pressButton(in: window, matchingAny: ["开始安静度与音量体检"]) : false
+        let reachedCenter = pressedEnv ? await waitUntil(timeout: 18.0) {
             if case .wizard(step: .measuringPoint(.center), _) = viewModel.appState { return true }
             return false
-        }
-        try? await Task.sleep(for: .milliseconds(500))
+        } : false
+        try? await Task.sleep(for: .milliseconds(450))
+        let envHealth = await viewModel.tapController?.healthSnapshot()
+        let envBuffers = envHealth?.nonZeroBuffers ?? 0
+        let ac03OK = pressedEnv && reachedCenter && envBuffers > 0
         recordStep(
-            name: "03_environment_check_live_audio",
+            name: "AC-03_environment_check_live_audio",
             button: "开始安静度与音量体检",
-            file: "03_wizard_env_check_passed.png",
+            file: "03_after_env_check_center.png",
             t0: tEnv,
-            passed: pressedEnv && reachedCenter,
-            detail: "pressed=\(pressedEnv), reachedCenter=\(reachedCenter), status=\(viewModel.wizardStatusText)"
+            passed: ac03OK,
+            detail: "pressed=\(pressedEnv), reachedCenter=\(reachedCenter), tapNonZeroBuffers=\(envBuffers), status=\(viewModel.wizardStatusText)"
         )
 
-        // Step 4: Measure Point 1 (Center) — real 4.45s log sweep playback + air capture
+        // AC-04: Measure Point 1 (Center)
         let tP1 = CFAbsoluteTimeGetCurrent()
-        let pressedP1 = pressButton(in: window, matchingAny: ["准备好了，开始第 1 处测音"])
-        let reachedLeft = await waitUntil(timeout: 25.0) {
+        let pressedP1 = ac03OK ? pressButton(in: window, matchingAny: ["准备好了，开始第 1 处测音"]) : false
+        let reachedLeft = pressedP1 ? await waitUntil(timeout: 28.0) {
             if case .wizard(step: .measuringPoint(.left), _) = viewModel.appState { return true }
             if case .wizard(step: .measuringPoint(.center), issue: .some(_)) = viewModel.appState { return true }
             return false
-        }
+        } : false
         let p1OK: Bool
-        if case .wizard(step: .measuringPoint(.left), _) = viewModel.appState { p1OK = true } else { p1OK = false }
-        try? await Task.sleep(for: .milliseconds(400))
+        if case .wizard(step: .measuringPoint(.left), _) = viewModel.appState, viewModel.completedPoints.count == 1 { p1OK = true } else { p1OK = false }
+        try? await Task.sleep(for: .milliseconds(350))
         recordStep(
-            name: "04_measure_point1_center",
+            name: "AC-04_measure_point1_center",
             button: "准备好了，开始第 1 处测音",
-            file: "04_wizard_after_point1.png",
+            file: "04_after_point1_center.png",
             t0: tP1,
             passed: pressedP1 && reachedLeft && p1OK,
             detail: "pressed=\(pressedP1), completedPoints=\(viewModel.completedPoints.count), status=\(viewModel.wizardStatusText)"
         )
 
-        // Step 5: Measure Point 2 (Left) — real 4.45s log sweep playback + air capture
+        // AC-05: Measure Point 2 (Left)
         let tP2 = CFAbsoluteTimeGetCurrent()
         let pressedP2 = p1OK ? pressButton(in: window, matchingAny: ["准备好了，开始第 2 处测音"]) : false
-        let reachedRight = pressedP2 ? await waitUntil(timeout: 25.0) {
+        let reachedRight = pressedP2 ? await waitUntil(timeout: 28.0) {
             if case .wizard(step: .measuringPoint(.right), _) = viewModel.appState { return true }
             if case .wizard(step: .measuringPoint(.left), issue: .some(_)) = viewModel.appState { return true }
             return false
         } : false
         let p2OK: Bool
-        if case .wizard(step: .measuringPoint(.right), _) = viewModel.appState { p2OK = true } else { p2OK = false }
-        try? await Task.sleep(for: .milliseconds(400))
+        if case .wizard(step: .measuringPoint(.right), _) = viewModel.appState, viewModel.completedPoints.count == 2 { p2OK = true } else { p2OK = false }
+        try? await Task.sleep(for: .milliseconds(350))
         recordStep(
-            name: "05_measure_point2_left",
+            name: "AC-05_measure_point2_left",
             button: "准备好了，开始第 2 处测音",
-            file: "05_wizard_after_point2.png",
+            file: "05_after_point2_left.png",
             t0: tP2,
             passed: pressedP2 && reachedRight && p2OK,
             detail: "pressed=\(pressedP2), completedPoints=\(viewModel.completedPoints.count), status=\(viewModel.wizardStatusText)"
         )
 
-        // Step 6: Measure Point 3 (Right) -> Real PEQ Solve -> Real Closed-Loop Verification -> Active A/B Workspace
+        // AC-06: Measure Point 3 (Right) -> PEQ Solve -> Closed-Loop Verification -> .activeABPreview
         let tP3 = CFAbsoluteTimeGetCurrent()
         let pressedP3 = p2OK ? pressButton(in: window, matchingAny: ["准备好了，开始第 3 处测音"]) : false
         let reachedAB = pressedP3 ? await waitUntil(timeout: 45.0) {
@@ -240,74 +272,85 @@ enum LiveGUIEndToEndRunner {
             if case .wizard(step: .completed, _) = viewModel.appState { return true }
             return false
         } : false
-        try? await Task.sleep(for: .milliseconds(700))
+        try? await Task.sleep(for: .milliseconds(600))
         let inAB: Bool
-        if case .activeABPreview = viewModel.appState { inAB = true } else { inAB = false }
+        if case .activeABPreview(isCalibratedB: true, intensity: .standard) = viewModel.appState { inAB = true } else { inAB = false }
         recordStep(
-            name: "06_measure_point3_solve_and_verify",
+            name: "AC-06_measure_point3_solve_and_verify",
             button: "准备好了，开始第 3 处测音",
             file: "06_ab_workspace_calibrated.png",
             t0: tP3,
             passed: pressedP3 && reachedAB && inAB && viewModel.activeProfile != nil,
-            detail: "pressed=\(pressedP3), reachedAB=\(inAB), filters=\(viewModel.activeProfile?.presets.count ?? 0), status=\(viewModel.wizardStatusText)"
+            detail: "pressed=\(pressedP3), inAB=\(inAB), presets=\(viewModel.activeProfile?.presets.count ?? 0)"
         )
 
-        // Step 7: In A/B Workspace, click real "试听参考曲" play button (calibrated B state)
+        // AC-07: Reference Track Playback + A/B Switch + Intensity Tier Switch
         var tapNonZero = 0
         var tapErrors = 0
         var tapPeak: Float = 0
         let tPlayB = CFAbsoluteTimeGetCurrent()
         let pressedPlay = inAB ? pressButton(in: window, matchingAny: ["试听参考曲", "播放", "play.fill"]) : false
-        try? await Task.sleep(for: .milliseconds(1600))
-        let isPlayingB = viewModel.isPlayingReferenceTrack && viewModel.isCalibratedB
-        let snapB = (viewModel.dspController as? RealtimeDSPEngine)?.readRawTelemetry()
-        tapNonZero = max(tapNonZero, Int(snapB?.nonZeroBuffers ?? 0))
-        tapErrors = max(tapErrors, Int(snapB?.formatErrorCount ?? 0))
-        tapPeak = max(tapPeak, snapB?.outputPeak ?? 0)
-        recordStep(
-            name: "07_ab_play_reference_calibrated_B",
-            button: "试听参考曲",
-            file: "07_ab_playing_calibrated_B.png",
-            t0: tPlayB,
-            passed: pressedPlay && isPlayingB,
-            detail: "pressedPlay=\(pressedPlay), isPlaying=\(viewModel.isPlayingReferenceTrack), isB=\(viewModel.isCalibratedB), tapPeak=\(String(format: "%.3f", (snapB?.outputPeak ?? 0)))"
-        )
-
-        // Step 8: While playing, click real "原声" button (A state), then switch back to "已校准" (B state), then stop
-        let tSwitchA = CFAbsoluteTimeGetCurrent()
-        let pressedA = inAB ? pressButton(in: window, matchingAny: ["原声"]) : false
-        try? await Task.sleep(for: .milliseconds(1400))
-        let isPlayingA = viewModel.isPlayingReferenceTrack && !viewModel.isCalibratedB
-        let snapA = (viewModel.dspController as? RealtimeDSPEngine)?.readRawTelemetry()
-        tapNonZero = max(tapNonZero, Int(snapA?.nonZeroBuffers ?? 0))
-        tapErrors = max(tapErrors, Int(snapA?.formatErrorCount ?? 0))
-        tapPeak = max(tapPeak, snapA?.outputPeak ?? 0)
-        recordStep(
-            name: "08_ab_switch_to_original_A",
-            button: "原声",
-            file: "08_ab_playing_original_A.png",
-            t0: tSwitchA,
-            passed: pressedA && isPlayingA,
-            detail: "pressedA=\(pressedA), isPlaying=\(viewModel.isPlayingReferenceTrack), isB=\(viewModel.isCalibratedB), tapNonZero=\(tapNonZero)"
-        )
-
-        // Switch back to B & stop reference track cleanly
-        _ = pressButton(in: window, matchingAny: ["已校准"])
-        try? await Task.sleep(for: .milliseconds(400))
-        if viewModel.isPlayingReferenceTrack {
-            _ = pressButton(in: window, matchingAny: ["试听参考曲", "暂停", "pause.fill"])
+        if pressedPlay {
+            try? await Task.sleep(for: .milliseconds(1600))
+            if let health = await viewModel.tapController?.healthSnapshot() {
+                tapNonZero = Int(health.nonZeroBuffers)
+                tapPeak = max(tapPeak, health.outputPeak)
+            }
+            if let raw = (viewModel.dspController as? RealtimeDSPEngine)?.readRawTelemetry() {
+                tapNonZero = max(tapNonZero, Int(raw.nonZeroBuffers))
+                tapErrors = Int(raw.formatErrorCount)
+                tapPeak = max(tapPeak, raw.outputPeak)
+            }
         }
+        recordStep(
+            name: "AC-07a_play_reference_track_B",
+            button: "试听参考曲",
+            file: "07_ab_playing_B.png",
+            t0: tPlayB,
+            passed: pressedPlay && viewModel.isPlayingReferenceTrack && viewModel.isCalibratedB && tapNonZero > 0 && tapErrors == 0 && tapPeak > 0,
+            detail: "playing=\(viewModel.isPlayingReferenceTrack), isB=\(viewModel.isCalibratedB), tapNonZero=\(tapNonZero), peak=\(String(format: "%.4f", tapPeak)), errors=\(tapErrors)"
+        )
+
+        let tSwitchA = CFAbsoluteTimeGetCurrent()
+        let pressedOrig = inAB ? pressButton(in: window, matchingAny: ["未处理直出", "原声"]) : false
+        try? await Task.sleep(for: .milliseconds(800))
+        recordStep(
+            name: "AC-07b_switch_to_original_A",
+            button: "原声",
+            file: "08_ab_playing_A.png",
+            t0: tSwitchA,
+            passed: pressedOrig && !viewModel.isCalibratedB,
+            detail: "pressedOrig=\(pressedOrig), isCalibratedB=\(viewModel.isCalibratedB)"
+        )
+
+        let tTier = CFAbsoluteTimeGetCurrent()
+        let pressedGentle = inAB ? pressButton(in: window, matchingAny: ["柔和"]) : false
+        try? await Task.sleep(for: .milliseconds(500))
+        let pressedCalB = inAB ? pressButton(in: window, matchingAny: ["低频平顺", "已校准"]) : false
+        try? await Task.sleep(for: .milliseconds(600))
+        if viewModel.isPlayingReferenceTrack {
+            _ = pressButton(in: window, matchingAny: ["试听参考曲", "pause.fill"])
+            try? await Task.sleep(for: .milliseconds(300))
+        }
+        recordStep(
+            name: "AC-07c_tier_gentle_and_calibrated_B",
+            button: "柔和 -> 已校准",
+            file: "09_ab_tier_gentle.png",
+            t0: tTier,
+            passed: pressedGentle && pressedCalB && viewModel.selectedIntensity == .gentle && viewModel.isCalibratedB,
+            detail: "intensity=\(viewModel.selectedIntensity), isCalibratedB=\(viewModel.isCalibratedB), playing=\(viewModel.isPlayingReferenceTrack)"
+        )
 
         let allPassed = steps.allSatisfy(\.passed) && tapErrors == 0 && tapNonZero > 0
-        let verSummary: String?
-        if let v = viewModel.activeProfile?.verificationReport {
-            verSummary = "peakReduction=\(String(format: "%.2f", v.effectivePeakReductionDB))dB, smoothness=\(v.smoothnessImprovementPercent)%, primaryPeakHz=\(String(format: "%.1f", v.primaryPeakFrequencyHz))"
-        } else {
-            verSummary = nil
+        let verSummary = viewModel.activeProfile.map { p in
+            let r = p.verificationReport
+            return "verified=\(r.verified), rounds=\(r.convergedRounds), cut=\(String(format: "%.1f", r.effectivePeakReductionDB))dB, smooth=+\(r.smoothnessImprovementPercent)%"
         }
 
         return LiveGUIEndToEndReport(
             timestamp: iso,
+            scenario: "matrix1_authorized_calibration",
+            status: allPassed ? "passed" : "failed",
             overallPassed: allPassed,
             outputDevice: outDev?.name ?? "unknown",
             outputSampleRateHz: outDev?.sampleRate ?? 0,
@@ -320,9 +363,406 @@ enum LiveGUIEndToEndRunner {
             tapNonZeroBuffers: tapNonZero,
             tapFormatErrorCount: tapErrors,
             tapOutputPeak: tapPeak,
-            failureReason: allPassed ? nil : (failureReason ?? "tapNonZero=\(tapNonZero), tapErrors=\(tapErrors)")
+            failureReason: allPassed ? nil : (failureReason ?? "matrix1 failed")
         )
     }
+
+    // MARK: - Matrix 2 (AC-08 ~ AC-10): Calibrated Re-entry -> Bypass & Re-enable Tap -> Recalibrate Cancel Restore
+
+    private static func executeMatrix2ReentryAndCancel(
+        window: NSWindow,
+        viewModel: AppViewModel,
+        outputDir: String
+    ) async -> LiveGUIEndToEndReport {
+        try? FileManager.default.createDirectory(atPath: outputDir, withIntermediateDirectories: true)
+        var steps: [LiveGUIStepRecord] = []
+        var failureReason: String?
+        let iso = ISO8601DateFormatter().string(from: Date())
+
+        func recordStep(
+            name: String,
+            button: String?,
+            file: String,
+            t0: CFAbsoluteTime,
+            passed: Bool,
+            detail: String
+        ) {
+            let fullPath = (outputDir as NSString).appendingPathComponent(file)
+            let saved = captureWindowPNG(window: window, to: fullPath)
+            let ok = passed && saved
+            if !ok && failureReason == nil {
+                failureReason = "\(name): \(detail) (screenshotSaved=\(saved))"
+            }
+            steps.append(LiveGUIStepRecord(
+                step: name,
+                buttonPressed: button,
+                screenshotFile: file,
+                appStateSummary: String(describing: viewModel.appState),
+                elapsedSeconds: CFAbsoluteTimeGetCurrent() - t0,
+                passed: ok,
+                detail: detail
+            ))
+        }
+
+        // AC-08: Fresh process launch reusing saved profile must skip onboarding & empty -> .activeABPreview + tap running
+        let tReentry = CFAbsoluteTimeGetCurrent()
+        let landedCalibrated = await waitUntil(timeout: 8.0) {
+            if case .activeABPreview(isCalibratedB: true, _) = viewModel.appState { return true }
+            return false
+        }
+        try? await Task.sleep(for: .milliseconds(500))
+        let outDev = viewModel.currentOutputDevice
+        let inDev = viewModel.availableInputDevices.first(where: { $0.isDefault }) ?? viewModel.availableInputDevices.first
+        let tapRunningOnReentry = (await viewModel.tapController?.isRunning) ?? false
+
+        if !landedCalibrated && (!viewModel.audioCaptureGranted || !viewModel.microphoneGranted) {
+            recordStep(
+                name: "AC-08_reentry_calibrated_main",
+                button: nil,
+                file: "10_reentry_calibrated_main.png",
+                t0: tReentry,
+                passed: false,
+                detail: "BLOCKED_TCC on reentry: state=\(viewModel.appState)"
+            )
+            return LiveGUIEndToEndReport(
+                timestamp: iso,
+                scenario: "matrix2_reentry_and_cancel",
+                status: "blocked_tcc",
+                overallPassed: false,
+                outputDevice: outDev?.name ?? "unknown",
+                outputSampleRateHz: outDev?.sampleRate ?? 0,
+                inputDevice: inDev?.name ?? "unknown",
+                inputSampleRateHz: inDev?.sampleRate ?? 0,
+                steps: steps,
+                solvedFilterCount: viewModel.activeProfile?.presets.count ?? 0,
+                measuredPointCount: viewModel.activeProfile?.measurements.count ?? 0,
+                verificationSummary: nil,
+                tapNonZeroBuffers: 0,
+                tapFormatErrorCount: 0,
+                tapOutputPeak: 0,
+                failureReason: "BLOCKED_TCC"
+            )
+        }
+
+        let ac08OK = landedCalibrated && viewModel.activeProfile != nil && tapRunningOnReentry
+        recordStep(
+            name: "AC-08_reentry_calibrated_main",
+            button: nil,
+            file: "10_reentry_calibrated_main.png",
+            t0: tReentry,
+            passed: ac08OK,
+            detail: "landedCalibrated=\(landedCalibrated), hasProfile=\(viewModel.activeProfile != nil), tapRunning=\(tapRunningOnReentry)"
+        )
+
+        // AC-09: Click "恢复原声" -> .bypassedOriginal (tap stopped) -> Click "已校准" (tap auto-restarts) -> Click "试听参考曲"
+        let tBypass = CFAbsoluteTimeGetCurrent()
+        let pressedRestore = ac08OK ? pressButton(in: window, matchingAny: ["恢复原声"]) : false
+        let reachedBypass = pressedRestore ? await waitUntil(timeout: 4.0) {
+            if case .bypassedOriginal = viewModel.appState { return true }
+            return false
+        } : false
+        try? await Task.sleep(for: .milliseconds(450))
+        let tapStoppedAfterBypass = !((await viewModel.tapController?.isRunning) ?? true)
+        recordStep(
+            name: "AC-09a_bypassed_original",
+            button: "恢复原声",
+            file: "11_bypassed_original.png",
+            t0: tBypass,
+            passed: pressedRestore && reachedBypass && tapStoppedAfterBypass,
+            detail: "pressedRestore=\(pressedRestore), reachedBypass=\(reachedBypass), tapStopped=\(tapStoppedAfterBypass)"
+        )
+
+        let tReenable = CFAbsoluteTimeGetCurrent()
+        let pressedCal = reachedBypass ? pressButton(in: window, matchingAny: ["低频平顺", "已校准"]) : false
+        let returnedActiveB = pressedCal ? await waitUntil(timeout: 5.0) {
+            if case .activeABPreview(isCalibratedB: true, _) = viewModel.appState { return true }
+            return false
+        } : false
+        try? await Task.sleep(for: .milliseconds(450))
+        let tapRestarted = (await viewModel.tapController?.isRunning) ?? false
+        let beforeBuffers = (await viewModel.tapController?.healthSnapshot())?.nonZeroBuffers ?? 0
+        let pressedRef = (returnedActiveB && tapRestarted) ? pressButton(in: window, matchingAny: ["试听参考曲", "播放", "play.fill"]) : false
+        var afterBuffers = beforeBuffers
+        var tapErrors = 0
+        var tapPeak: Float = 0
+        if pressedRef {
+            try? await Task.sleep(for: .milliseconds(1500))
+            if let health = await viewModel.tapController?.healthSnapshot() {
+                afterBuffers = health.nonZeroBuffers
+                tapPeak = max(tapPeak, health.outputPeak)
+            }
+            if let raw = (viewModel.dspController as? RealtimeDSPEngine)?.readRawTelemetry() {
+                tapErrors = Int(raw.formatErrorCount)
+                tapPeak = max(tapPeak, raw.outputPeak)
+            }
+        }
+        let ac09bOK = pressedCal && returnedActiveB && tapRestarted && pressedRef && afterBuffers > beforeBuffers && tapPeak > 0 && tapErrors == 0
+        recordStep(
+            name: "AC-09b_restored_calibrated_B_and_audition",
+            button: "已校准 -> 试听参考曲",
+            file: "12_restored_calibrated_B.png",
+            t0: tReenable,
+            passed: ac09bOK,
+            detail: "tapRestarted=\(tapRestarted), buffers=\(beforeBuffers)->\(afterBuffers), peak=\(String(format: "%.4f", tapPeak)), errors=\(tapErrors)"
+        )
+        if viewModel.isPlayingReferenceTrack {
+            _ = pressButton(in: window, matchingAny: ["试听参考曲", "pause.fill"])
+            try? await Task.sleep(for: .milliseconds(250))
+        }
+
+        // AC-10: Click "重新校准" -> enter .wizard(.selectMic) -> Click "取消" -> restore .activeABPreview within 3s with tap running
+        let tRecal = CFAbsoluteTimeGetCurrent()
+        let pressedRecal = pressButton(in: window, matchingAny: ["重新校准"])
+        let enteredWizard = pressedRecal ? await waitUntil(timeout: 5.0) {
+            if case .wizard(step: .selectMic, _) = viewModel.appState { return true }
+            return false
+        } : false
+        try? await Task.sleep(for: .milliseconds(400))
+        recordStep(
+            name: "AC-10a_recalibrate_wizard_entry",
+            button: "重新校准",
+            file: "13_recalibrate_wizard_entry.png",
+            t0: tRecal,
+            passed: pressedRecal && enteredWizard,
+            detail: "pressedRecal=\(pressedRecal), enteredWizard=\(enteredWizard), state=\(viewModel.appState)"
+        )
+
+        let tCancel = CFAbsoluteTimeGetCurrent()
+        let pressedCancel = enteredWizard ? pressButton(in: window, matchingAny: ["取消"]) : false
+        let restoredAB = pressedCancel ? await waitUntil(timeout: 3.0) {
+            if case .activeABPreview(isCalibratedB: true, _) = viewModel.appState { return true }
+            return false
+        } : false
+        let cancelElapsed = CFAbsoluteTimeGetCurrent() - tCancel
+        try? await Task.sleep(for: .milliseconds(400))
+        let tapAliveAfterCancel = (await viewModel.tapController?.isRunning) ?? false
+        let ac10bOK = pressedCancel && restoredAB && cancelElapsed <= 3.0 && viewModel.activeProfile != nil && tapAliveAfterCancel
+        recordStep(
+            name: "AC-10b_cancel_wizard_restored_ab",
+            button: "取消",
+            file: "14_after_cancel_restored_ab.png",
+            t0: tCancel,
+            passed: ac10bOK,
+            detail: "pressedCancel=\(pressedCancel), restoredAB=\(restoredAB), elapsed=\(String(format: "%.2f", cancelElapsed))s, hasProfile=\(viewModel.activeProfile != nil), tapRunning=\(tapAliveAfterCancel)"
+        )
+
+        let allPassed = steps.allSatisfy(\.passed) && tapErrors == 0
+        return LiveGUIEndToEndReport(
+            timestamp: iso,
+            scenario: "matrix2_reentry_and_cancel",
+            status: allPassed ? "passed" : "failed",
+            overallPassed: allPassed,
+            outputDevice: outDev?.name ?? "unknown",
+            outputSampleRateHz: outDev?.sampleRate ?? 0,
+            inputDevice: inDev?.name ?? "unknown",
+            inputSampleRateHz: inDev?.sampleRate ?? 0,
+            steps: steps,
+            solvedFilterCount: viewModel.activeProfile?.presets.count ?? 0,
+            measuredPointCount: viewModel.activeProfile?.measurements.count ?? 0,
+            verificationSummary: nil,
+            tapNonZeroBuffers: Int(afterBuffers),
+            tapFormatErrorCount: tapErrors,
+            tapOutputPeak: tapPeak,
+            failureReason: allPassed ? nil : (failureReason ?? "matrix2 failed")
+        )
+    }
+
+    // MARK: - Matrix 3a (AC-11): Cold Ungranted Onboarding
+
+    private static func executeMatrix3UngrantedOnboarding(
+        window: NSWindow,
+        viewModel: AppViewModel,
+        outputDir: String
+    ) async -> LiveGUIEndToEndReport {
+        try? FileManager.default.createDirectory(atPath: outputDir, withIntermediateDirectories: true)
+        var steps: [LiveGUIStepRecord] = []
+        var failureReason: String?
+        let iso = ISO8601DateFormatter().string(from: Date())
+
+        let t0 = CFAbsoluteTimeGetCurrent()
+        try? await Task.sleep(for: .milliseconds(900))
+        let outDev = viewModel.currentOutputDevice
+        let inDev = viewModel.availableInputDevices.first(where: { $0.isDefault }) ?? viewModel.availableInputDevices.first
+
+        let stayedOnboarding: Bool
+        if case .onboardingPermissions = viewModel.appState { stayedOnboarding = true } else { stayedOnboarding = false }
+        let initiallyNotReady = !viewModel.audioCaptureGranted && !viewModel.microphoneGranted && !viewModel.isOnboardingReady
+        let pressedSkip = stayedOnboarding ? pressButton(in: window, matchingAny: ["我用手机扫码测音，暂不开启 Mac 麦"]) : false
+        try? await Task.sleep(for: .milliseconds(450))
+        let stillBlockedByStep1: Bool
+        if case .onboardingPermissions = viewModel.appState, viewModel.skippedMacMicrophoneForPhone, !viewModel.isOnboardingReady {
+            stillBlockedByStep1 = true
+        } else {
+            stillBlockedByStep1 = false
+        }
+
+        let file = "15_cold_ungranted_onboarding.png"
+        let saved = captureWindowPNG(window: window, to: (outputDir as NSString).appendingPathComponent(file))
+        let ok = stayedOnboarding && initiallyNotReady && pressedSkip && stillBlockedByStep1 && saved
+        if !ok {
+            failureReason = "AC-11 failed: stayed=\(stayedOnboarding), notReady=\(initiallyNotReady), pressedSkip=\(pressedSkip), stillBlocked=\(stillBlockedByStep1), saved=\(saved)"
+        }
+        steps.append(LiveGUIStepRecord(
+            step: "AC-11_cold_ungranted_onboarding",
+            buttonPressed: "我用手机扫码测音，暂不开启 Mac 麦",
+            screenshotFile: file,
+            appStateSummary: String(describing: viewModel.appState),
+            elapsedSeconds: CFAbsoluteTimeGetCurrent() - t0,
+            passed: ok,
+            detail: "stayedOnboarding=\(stayedOnboarding), skippedMacMic=\(viewModel.skippedMacMicrophoneForPhone), isReady=\(viewModel.isOnboardingReady)"
+        ))
+
+        return LiveGUIEndToEndReport(
+            timestamp: iso,
+            scenario: "matrix3_ungranted_onboarding",
+            status: ok ? "passed" : "failed",
+            overallPassed: ok,
+            outputDevice: outDev?.name ?? "unknown",
+            outputSampleRateHz: outDev?.sampleRate ?? 0,
+            inputDevice: inDev?.name ?? "unknown",
+            inputSampleRateHz: inDev?.sampleRate ?? 0,
+            steps: steps,
+            solvedFilterCount: 0,
+            measuredPointCount: 0,
+            verificationSummary: nil,
+            tapNonZeroBuffers: 0,
+            tapFormatErrorCount: 0,
+            tapOutputPeak: 0,
+            failureReason: failureReason
+        )
+    }
+
+    // MARK: - Matrix 3b (AC-12): Environment Check .outputNotReady Recovery & Back to Select Mic
+
+    private static func executeMatrix3EnvIssueRecovery(
+        window: NSWindow,
+        viewModel: AppViewModel,
+        outputDir: String
+    ) async -> LiveGUIEndToEndReport {
+        try? FileManager.default.createDirectory(atPath: outputDir, withIntermediateDirectories: true)
+        var steps: [LiveGUIStepRecord] = []
+        var failureReason: String?
+        let iso = ISO8601DateFormatter().string(from: Date())
+
+        func recordStep(
+            name: String,
+            button: String?,
+            file: String,
+            t0: CFAbsoluteTime,
+            passed: Bool,
+            detail: String
+        ) {
+            let fullPath = (outputDir as NSString).appendingPathComponent(file)
+            let saved = captureWindowPNG(window: window, to: fullPath)
+            let ok = passed && saved
+            if !ok && failureReason == nil {
+                failureReason = "\(name): \(detail) (screenshotSaved=\(saved))"
+            }
+            steps.append(LiveGUIStepRecord(
+                step: name,
+                buttonPressed: button,
+                screenshotFile: file,
+                appStateSummary: String(describing: viewModel.appState),
+                elapsedSeconds: CFAbsoluteTimeGetCurrent() - t0,
+                passed: ok,
+                detail: detail
+            ))
+        }
+
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let reachedEmpty = await waitUntil(timeout: 6.0) {
+            if case .emptyUncalibrated = viewModel.appState { return true }
+            return false
+        }
+        try? await Task.sleep(for: .milliseconds(400))
+        let outDev = viewModel.currentOutputDevice
+        let inDev = viewModel.availableInputDevices.first(where: { $0.isDefault }) ?? viewModel.availableInputDevices.first
+
+        if !reachedEmpty && (!viewModel.audioCaptureGranted || !viewModel.microphoneGranted) {
+            return LiveGUIEndToEndReport(
+                timestamp: iso,
+                scenario: "matrix3_env_issue_recovery",
+                status: "blocked_tcc",
+                overallPassed: false,
+                outputDevice: outDev?.name ?? "unknown",
+                outputSampleRateHz: outDev?.sampleRate ?? 0,
+                inputDevice: inDev?.name ?? "unknown",
+                inputSampleRateHz: inDev?.sampleRate ?? 0,
+                steps: steps,
+                solvedFilterCount: 0,
+                measuredPointCount: 0,
+                verificationSummary: nil,
+                tapNonZeroBuffers: 0,
+                tapFormatErrorCount: 0,
+                tapOutputPeak: 0,
+                failureReason: "BLOCKED_TCC"
+            )
+        }
+
+        let pressedStart = reachedEmpty ? pressButton(in: window, matchingAny: ["开始一键校准"]) : false
+        let enteredSelect = pressedStart ? await waitUntil(timeout: 5.0) {
+            if case .wizard(step: .selectMic, _) = viewModel.appState { return true }
+            return false
+        } : false
+        try? await Task.sleep(for: .milliseconds(300))
+        let pressedMac = enteredSelect ? pressButton(in: window, matchingAny: ["Mac 麦克风"]) : false
+        try? await Task.sleep(for: .milliseconds(300))
+        let pressedEnv = pressedMac ? pressButton(in: window, matchingAny: ["开始安静度与音量体检"]) : false
+        let reachedOutputIssue = pressedEnv ? await waitUntil(timeout: 5.0) {
+            if case .wizard(step: .environmentCheck, issue: .outputNotReady) = viewModel.appState { return true }
+            return false
+        } : false
+        try? await Task.sleep(for: .milliseconds(450))
+        let axText = dumpAllWindowText()
+        let hasAccurateTitle = axText.contains("音箱音频输出未就绪")
+        let noMisleadingTitle = !axText.contains("复测未检测到校准生效")
+        recordStep(
+            name: "AC-12a_env_issue_output_not_ready",
+            button: "开始安静度与音量体检",
+            file: "16_env_issue_output_not_ready.png",
+            t0: t0,
+            passed: reachedOutputIssue && hasAccurateTitle && noMisleadingTitle,
+            detail: "reachedOutputIssue=\(reachedOutputIssue), accurateTitle=\(hasAccurateTitle), noMisleading=\(noMisleadingTitle)"
+        )
+
+        let tBack = CFAbsoluteTimeGetCurrent()
+        let pressedBack = reachedOutputIssue ? pressButton(in: window, matchingAny: ["返回重选麦克风"]) : false
+        let returnedSelectMic = pressedBack ? await waitUntil(timeout: 4.0) {
+            if case .wizard(step: .selectMic, issue: nil) = viewModel.appState { return true }
+            return false
+        } : false
+        try? await Task.sleep(for: .milliseconds(400))
+        recordStep(
+            name: "AC-12b_back_to_select_mic",
+            button: "返回重选麦克风",
+            file: "17_env_issue_back_to_select_mic.png",
+            t0: tBack,
+            passed: pressedBack && returnedSelectMic,
+            detail: "pressedBack=\(pressedBack), returnedSelectMic=\(returnedSelectMic), state=\(viewModel.appState)"
+        )
+
+        let allPassed = steps.allSatisfy(\.passed)
+        return LiveGUIEndToEndReport(
+            timestamp: iso,
+            scenario: "matrix3_env_issue_recovery",
+            status: allPassed ? "passed" : "failed",
+            overallPassed: allPassed,
+            outputDevice: outDev?.name ?? "unknown",
+            outputSampleRateHz: outDev?.sampleRate ?? 0,
+            inputDevice: inDev?.name ?? "unknown",
+            inputSampleRateHz: inDev?.sampleRate ?? 0,
+            steps: steps,
+            solvedFilterCount: 0,
+            measuredPointCount: 0,
+            verificationSummary: nil,
+            tapNonZeroBuffers: 0,
+            tapFormatErrorCount: 0,
+            tapOutputPeak: 0,
+            failureReason: failureReason
+        )
+    }
+
+    // MARK: - Helpers
 
     private static func waitUntil(timeout: Double, condition: @MainActor () -> Bool) async -> Bool {
         let deadline = CFAbsoluteTimeGetCurrent() + timeout
@@ -372,26 +812,10 @@ enum LiveGUIEndToEndRunner {
         return parts.joined(separator: " ")
     }
 
-    private static func dumpAXTree(in window: NSWindow) -> String {
+    private static func dumpAllWindowText() -> String {
         let appElem = AXUIElementCreateApplication(getpid())
-        var lines: [String] = []
-        var stack: [(AXUIElement, Int)] = []
-        if let wins = axCopy(appElem, kAXWindowsAttribute) as? [AXUIElement] {
-            for w in wins { stack.append((w, 0)) }
-        } else {
-            return "AXWindows=nil (pid=\(getpid()))"
-        }
-        while !stack.isEmpty && lines.count < 80 {
-            let (el, d) = stack.removeFirst()
-            let role = (axCopy(el, kAXRoleAttribute) as? String) ?? "?"
-            let title = (axCopy(el, kAXTitleAttribute) as? String) ?? ""
-            let desc = (axCopy(el, kAXDescriptionAttribute) as? String) ?? ""
-            let val = (axCopy(el, kAXValueAttribute) as? String) ?? ""
-            let kids = (axCopy(el, kAXChildrenAttribute) as? [AXUIElement]) ?? []
-            lines.append("\(String(repeating: "  ", count: min(d, 6)))\(role) title=\(title) desc=\(desc) val=\(val) kids=\(kids.count)")
-            for k in kids.reversed() { stack.insert((k, d + 1), at: 0) }
-        }
-        return lines.joined(separator: "\n")
+        guard let wins = axCopy(appElem, kAXWindowsAttribute) as? [AXUIElement] else { return "" }
+        return wins.map { axCollectText($0, depth: 0) }.joined(separator: "\n")
     }
 
     private static func pressButton(in window: NSWindow, matchingAny targets: [String]) -> Bool {

@@ -456,9 +456,25 @@ public actor CalibrationOrchestrator: CalibrationOrchestrating {
         try checkCancelled()
 
         let peakDB = analyzer.measurePeakDBFS(levelBuffer)
-        let (issue, status): (AudioEnvironmentIssue?, String) = peakDB >= -0.5
-            ? (.volumeTooLoud, "音箱音量偏大，请稍微调小后再测")
-            : (peakDB < -33.0 ? (.volumeTooLow, "音箱声音偏小，请适当调大音量后再测") : (nil, "环境与音量体检通过，可以开始测音"))
+        let deltaDB = peakDB - noiseFloorDB
+        let outputTelemetry = dspController.readTelemetry()
+        let outputSilentAtTap = (tapController != nil) && (outputTelemetry.outputPeak < 1e-4)
+        let noAcousticRise = (peakDB < -33.0) && (deltaDB < 3.0)
+
+        let (issue, status): (AudioEnvironmentIssue?, String)
+        if peakDB >= -0.5 {
+            issue = .volumeTooLoud
+            status = "音箱音量偏大，请稍微调小后再测"
+        } else if outputSilentAtTap || noAcousticRise {
+            issue = .outputNotReady
+            status = "音箱音频输出未就绪或未检测到发声，请检查音箱音量、静音状态与系统音频权限"
+        } else if peakDB < -33.0 {
+            issue = .volumeTooLow
+            status = "音箱声音偏小，请适当调大音量后再测"
+        } else {
+            issue = nil
+            status = "环境与音量体检通过，可以开始测音"
+        }
 
         emit(step: .environmentCheck, progress: 1.0, statusText: status, issue: issue)
         return EnvironmentCheckResult(noiseFloorDBFS: noiseFloorDB, playbackPeakDBFS: peakDB, issue: issue, passed: issue == nil)

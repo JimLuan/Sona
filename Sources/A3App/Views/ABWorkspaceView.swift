@@ -221,6 +221,21 @@ public struct ABWorkspaceView: View {
                     .background(RoundedRectangle(cornerRadius: DesignTokens.controlCornerRadius, style: .continuous).fill(DesignTokens.accentCalibrated.opacity(0.12)))
                 }
 
+                if let errMsg = viewModel.lastAudioErrorMessage, !errMsg.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(DesignTokens.statusWarning)
+                        Text(errMsg).font(DesignTokens.fontCaption).foregroundStyle(DesignTokens.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Button { viewModel.lastAudioErrorMessage = nil } label: {
+                            Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(DesignTokens.textSecondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 12).padding(.vertical, 9)
+                    .background(RoundedRectangle(cornerRadius: DesignTokens.controlCornerRadius, style: .continuous).fill(DesignTokens.statusWarning.opacity(0.10)))
+                }
+
                 heroABControlCard
                 measuredResultCurveCard
                 bottomActionBar
@@ -232,10 +247,10 @@ public struct ABWorkspaceView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 4) {
                 abSegmentButton(title: "已校准", subtitle: "低频平顺", isSelected: viewModel.isCalibratedB, activeColor: DesignTokens.accentCalibrated) {
-                    viewModel.setABMode(calibratedB: true)
+                    Task { await viewModel.setABModeAsync(calibratedB: true) }
                 }
                 abSegmentButton(title: "原声", subtitle: "未处理直出", isSelected: !viewModel.isCalibratedB, activeColor: DesignTokens.textPrimary.opacity(0.16)) {
-                    viewModel.setABMode(calibratedB: false)
+                    Task { await viewModel.setABModeAsync(calibratedB: false) }
                 }
             }
             .padding(4)
@@ -265,7 +280,7 @@ public struct ABWorkspaceView: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 10) {
-                    Button { viewModel.toggleReferenceTrack() } label: {
+                    Button { Task { await viewModel.toggleReferenceTrackAsync() } } label: {
                         Image(systemName: viewModel.isPlayingReferenceTrack ? "pause.fill" : "play.fill")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(Color.white)

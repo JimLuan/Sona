@@ -212,13 +212,48 @@ public struct HelpPermissionsSheetView: View {
             .foregroundStyle(DesignTokens.textSecondary)
             .a3Card()
 
-            HStack {
-                Button("打开系统声音权限设置") {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("系统声音优化权限")
+                        .font(DesignTokens.fontBodyMedium)
+                        .foregroundStyle(DesignTokens.textPrimary)
+                    Spacer()
+                    Text(viewModel.audioCaptureGranted ? "已就绪" : (viewModel.audioCapturePermissionState == .denied ? "未授权 / 被拦截" : "待开启"))
+                        .font(DesignTokens.fontCaptionMedium)
+                        .foregroundStyle(viewModel.audioCaptureGranted ? DesignTokens.accentCalibrated : DesignTokens.statusWarning)
+                }
+                HStack {
+                    Text("麦克风收音权限")
+                        .font(DesignTokens.fontBodyMedium)
+                        .foregroundStyle(DesignTokens.textPrimary)
+                    Spacer()
+                    Text(
+                        viewModel.microphoneGranted
+                            ? "已就绪"
+                            : (viewModel.skippedMacMicrophoneForPhone
+                                ? "已选手机扫码"
+                                : (viewModel.microphonePermissionState == .denied ? "已被系统拒绝" : "待开启"))
+                    )
+                        .font(DesignTokens.fontCaptionMedium)
+                        .foregroundStyle(
+                            (viewModel.microphoneGranted || viewModel.skippedMacMicrophoneForPhone)
+                                ? DesignTokens.accentCalibrated
+                                : DesignTokens.statusWarning
+                        )
+                }
+            }
+            .a3Card()
+
+            HStack(spacing: 8) {
+                Button("系统声音设置") {
                     viewModel.openAudioCaptureSystemSettings()
+                }
+                Button("系统麦克风设置") {
+                    viewModel.openMicrophoneSystemSettings()
                 }
                 Spacer()
                 Button("重新检测权限") {
-                    Task { await viewModel.recheckSilentTapRecovery() }
+                    Task { await viewModel.refreshPermissions(autoAdvance: true) }
                 }
             }
         }

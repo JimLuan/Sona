@@ -290,7 +290,7 @@ struct AppViewModelTests {
         #expect(vm.appState == .onboardingPermissions)
         #expect(!vm.isOnboardingReady)
 
-        vm.requestAudioCapturePermission()
+        await vm.requestAudioCapturePermission()
         #expect(!vm.isOnboardingReady)
 
         vm.skipMacMicrophoneForPhone()
@@ -426,7 +426,7 @@ struct AppViewModelTests {
         #expect(vm.appState == .activeABPreview(isCalibratedB: true, intensity: .strong))
         #expect(dsp.abModes.last == true)
 
-        vm.toggleReferenceTrack()
+        await vm.toggleReferenceTrackAsync()
         #expect(vm.isPlayingReferenceTrack)
         #expect(dsp.injectionStartedCount == 1)
         #expect(dsp.lastInjectedSampleCount > 48_000)

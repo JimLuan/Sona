@@ -9,6 +9,8 @@ public final class ProfileStore: ProfileStoring, Sendable {
         public static let autoEnableOnConnect = "com.a3acoustic.calibrator.autoEnableOnConnect"
         public static let selectedIntensity = "com.a3acoustic.calibrator.selectedIntensity"
         public static let loudnessAlignEnabled = "com.a3acoustic.calibrator.loudnessAlignEnabled"
+        public static let skippedMacMicrophoneForPhone = "com.a3acoustic.calibrator.skippedMacMicrophoneForPhone"
+        public static let lastVerifiedAudioCaptureAt = "com.a3acoustic.calibrator.lastVerifiedAudioCaptureAt"
     }
 
     public let baseDirectoryURL: URL
@@ -78,6 +80,33 @@ public final class ProfileStore: ProfileStoring, Sendable {
         if let defaults = UserDefaults(suiteName: userDefaultsSuiteName) {
             defaults.removePersistentDomain(forName: userDefaultsSuiteName)
             defaults.synchronize()
+        }
+    }
+
+    public func loadSkippedMacMicrophoneForPhone() -> Bool {
+        UserDefaults(suiteName: userDefaultsSuiteName)?
+            .bool(forKey: DefaultsKey.skippedMacMicrophoneForPhone) ?? false
+    }
+
+    public func saveSkippedMacMicrophoneForPhone(_ skipped: Bool) {
+        if let defaults = UserDefaults(suiteName: userDefaultsSuiteName) {
+            defaults.set(skipped, forKey: DefaultsKey.skippedMacMicrophoneForPhone)
+        }
+    }
+
+    public func loadLastVerifiedAudioCaptureAt() -> Date? {
+        guard let timestamp = UserDefaults(suiteName: userDefaultsSuiteName)?
+            .object(forKey: DefaultsKey.lastVerifiedAudioCaptureAt) as? Double
+        else { return nil }
+        return Date(timeIntervalSince1970: timestamp)
+    }
+
+    public func saveLastVerifiedAudioCaptureAt(_ date: Date?) {
+        guard let defaults = UserDefaults(suiteName: userDefaultsSuiteName) else { return }
+        if let date {
+            defaults.set(date.timeIntervalSince1970, forKey: DefaultsKey.lastVerifiedAudioCaptureAt)
+        } else {
+            defaults.removeObject(forKey: DefaultsKey.lastVerifiedAudioCaptureAt)
         }
     }
 }

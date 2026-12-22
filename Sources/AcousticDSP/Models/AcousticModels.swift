@@ -433,6 +433,7 @@ public struct CalibrationProfile: Codable, Sendable, Equatable, Identifiable {
 public enum AudioEnvironmentIssue: String, Codable, Sendable, Equatable, Hashable {
     case tooNoisy
     case micSilent
+    case outputNotReady
     case volumeTooLow
     case volumeTooLoud
     case phoneDisconnected

@@ -221,11 +221,48 @@ public protocol LanMicSessionProviding: Sendable {
     func stopSession() async
 }
 
+/// OS-level authorization state for microphone or system audio capture.
+public enum PermissionAuthorizationState: String, Codable, Sendable, Equatable, Hashable {
+    case notDetermined
+    case granted
+    case denied
+}
+
+/// Live result from probing CoreAudio Process Tap system audio capture readiness.
+public struct AudioCaptureProbeResult: Sendable, Equatable {
+    public let state: PermissionAuthorizationState
+    public let diagnosticMessage: String?
+
+    public init(state: PermissionAuthorizationState, diagnosticMessage: String? = nil) {
+        self.state = state
+        self.diagnosticMessage = diagnosticMessage
+    }
+}
+
+/// Abstracts live macOS permission queries and probes so AppViewModel is deterministic in tests.
+public protocol SystemPermissionProbing: Sendable {
+    func microphoneAuthorizationState() -> PermissionAuthorizationState
+    func requestMicrophoneAccess() async -> PermissionAuthorizationState
+    func probeAudioCaptureAccess(targetOutputDeviceUID: String?) async -> AudioCaptureProbeResult
+}
+
 /// Persistent storage for calibration profile, device binding, and full uninstall cleanup.
 public protocol ProfileStoring: Sendable {
     func loadProfile() throws -> CalibrationProfile?
     func saveProfile(_ profile: CalibrationProfile) throws
     func clearAllData() throws
+
+    func loadSkippedMacMicrophoneForPhone() -> Bool
+    func saveSkippedMacMicrophoneForPhone(_ skipped: Bool)
+    func loadLastVerifiedAudioCaptureAt() -> Date?
+    func saveLastVerifiedAudioCaptureAt(_ date: Date?)
+}
+
+public extension ProfileStoring {
+    func loadSkippedMacMicrophoneForPhone() -> Bool { false }
+    func saveSkippedMacMicrophoneForPhone(_ skipped: Bool) {}
+    func loadLastVerifiedAudioCaptureAt() -> Date? { nil }
+    func saveLastVerifiedAudioCaptureAt(_ date: Date?) {}
 }
 
 /// End-to-end closed-loop calibration coordinator (check -> 3-point A -> solve -> B verify & refine).

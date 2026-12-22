@@ -105,14 +105,53 @@ public struct WizardView: View {
                 micOptionPill(kind: .builtInMac, title: "Mac 麦克风", icon: "laptopcomputer")
             }
 
+            let isLanDisconnected = viewModel.selectedMicSource == .lanPhoneWeb
+                && !(viewModel.lanSessionInfo?.isClientConnected ?? false)
+                && viewModel.launchConfig.state == nil
+            let isMacMicUnauthorized = viewModel.selectedMicSource == .builtInMac
+                && !viewModel.microphoneGranted
+                && viewModel.launchConfig.state == nil
+
+            if isMacMicUnauthorized {
+                HStack(spacing: 8) {
+                    Image(systemName: "mic.slash.fill").foregroundStyle(DesignTokens.statusWarning)
+                    Text("尚未开启 Mac 麦克风权限，请先授权或改用手机扫码收音。")
+                        .font(DesignTokens.fontCaption)
+                        .foregroundStyle(DesignTokens.textSecondary)
+                    Spacer()
+                    Button {
+                        if viewModel.microphonePermissionState == .denied {
+                            viewModel.openMicrophoneSystemSettings()
+                        } else {
+                            Task { await viewModel.requestMicrophonePermission() }
+                        }
+                    } label: {
+                        Text(viewModel.microphonePermissionState == .denied ? "打开麦克风设置" : "去开启麦克风权限")
+                            .font(DesignTokens.fontCaptionMedium)
+                            .foregroundStyle(DesignTokens.accentCalibrated)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(RoundedRectangle(cornerRadius: DesignTokens.smallCornerRadius, style: .continuous).fill(DesignTokens.statusWarning.opacity(0.10)))
+            }
+
             Button { Task { await viewModel.beginEnvironmentCheck() } } label: {
-                Text(viewModel.selectedMicSource == .lanPhoneWeb ? "手机已开启收音，开始体检" : "开始安静度与音量体检")
+                Text(
+                    isLanDisconnected
+                        ? "请先用手机扫码并点击开启收音"
+                        : (viewModel.selectedMicSource == .lanPhoneWeb ? "手机已开启收音，开始体检" : "开始安静度与音量体检")
+                )
                     .font(DesignTokens.fontBodySemibold)
                     .frame(maxWidth: .infinity).frame(height: DesignTokens.primaryButtonHeight)
                     .foregroundStyle(Color.white)
-                    .background(RoundedRectangle(cornerRadius: DesignTokens.controlCornerRadius, style: .continuous).fill(DesignTokens.accentCalibrated))
+                    .background(
+                        RoundedRectangle(cornerRadius: DesignTokens.controlCornerRadius, style: .continuous)
+                            .fill(isLanDisconnected ? DesignTokens.accentCalibrated.opacity(0.45) : DesignTokens.accentCalibrated)
+                    )
             }
             .buttonStyle(.plain)
+            .disabled(isLanDisconnected)
         }
     }
 
@@ -219,20 +258,22 @@ public struct WizardView: View {
                 Text("环境安静度与音量体检").font(DesignTokens.fontPageTitle).foregroundStyle(DesignTokens.textPrimary)
                 Text("请保持房间短暂安静，软件会自动检测环境底噪并播放 1 秒温和定位音。").font(DesignTokens.fontBody).foregroundStyle(DesignTokens.textSecondary)
             }
-            VStack(spacing: 14) {
-                HStack {
-                    ProgressView(value: viewModel.wizardProgress).tint(DesignTokens.accentCalibrated)
-                    Text("\(Int(viewModel.wizardProgress * 100))%").font(DesignTokens.fontCaptionMedium).monospacedDigit()
-                        .foregroundStyle(DesignTokens.textSecondary).frame(width: 38, alignment: .trailing)
+            if issue == nil {
+                VStack(spacing: 14) {
+                    HStack {
+                        ProgressView(value: viewModel.wizardProgress).tint(DesignTokens.accentCalibrated)
+                        Text("\(Int(viewModel.wizardProgress * 100))%").font(DesignTokens.fontCaptionMedium).monospacedDigit()
+                            .foregroundStyle(DesignTokens.textSecondary).frame(width: 38, alignment: .trailing)
+                    }
+                    HStack(spacing: 10) {
+                        Image(systemName: "waveform").foregroundStyle(DesignTokens.accentCalibrated)
+                        Text(viewModel.wizardStatusText.isEmpty ? "正在听取房间环境声音…" : viewModel.wizardStatusText)
+                            .font(DesignTokens.fontBody).foregroundStyle(DesignTokens.textPrimary)
+                        Spacer()
+                    }
                 }
-                HStack(spacing: 10) {
-                    Image(systemName: "waveform").foregroundStyle(DesignTokens.accentCalibrated)
-                    Text(viewModel.wizardStatusText.isEmpty ? "正在听取房间环境声音…" : viewModel.wizardStatusText)
-                        .font(DesignTokens.fontBody).foregroundStyle(DesignTokens.textPrimary)
-                    Spacer()
-                }
+                .a3Card()
             }
-            .a3Card()
         }
     }
 
@@ -357,6 +398,7 @@ public struct WizardView: View {
             switch issue {
             case .tooNoisy: return ("环境现在有点吵", "空调、风扇或人声会影响准确度，稍微安静 5 秒后再试。", "重新检测安静度")
             case .micSilent: return ("暂时没有听到麦克风声音", "请检查麦克风是否静音，或改用手机扫码收音。", "重新检测")
+            case .outputNotReady: return ("音箱音频输出未就绪", "可能是音箱静音、被独占或系统声音权限尚未勾选。", "重试体检")
             case .volumeTooLow: return ("音箱声音太小", "麦克风听不太清，请把音箱音量调到平时看电影或听歌的正常大小。", "调好了，再试一次")
             case .volumeTooLoud: return ("声音稍微有点大", "麦克风听着发闷，请把音箱音量稍微调小一格。", "调好了，再试一次")
             case .phoneDisconnected: return ("手机连接断开了", "可能是息屏或切到了后台，请重新点亮手机页面或重新扫码。", "重新连接")
@@ -365,31 +407,67 @@ public struct WizardView: View {
             }
         }()
 
-        return HStack(spacing: 12) {
-            Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 18)).foregroundStyle(DesignTokens.statusWarning)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(DesignTokens.fontBodySemibold).foregroundStyle(DesignTokens.textPrimary)
-                Text((viewModel.lastAudioErrorMessage?.isEmpty == false ? viewModel.lastAudioErrorMessage! : message))
-                    .font(DesignTokens.fontCaption)
-                    .foregroundStyle(DesignTokens.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer()
-            Button {
-                Task {
-                    switch step {
-                    case .environmentCheck: await viewModel.beginEnvironmentCheck()
-                    case .measuringPoint: await viewModel.measureCurrentPoint()
-                    case .closedLoopVerifying: await viewModel.runClosedLoopVerification()
-                    default: break
-                    }
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 18)).foregroundStyle(DesignTokens.statusWarning)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title).font(DesignTokens.fontBodySemibold).foregroundStyle(DesignTokens.textPrimary)
+                    Text((viewModel.lastAudioErrorMessage?.isEmpty == false ? viewModel.lastAudioErrorMessage! : message))
+                        .font(DesignTokens.fontCaption)
+                        .foregroundStyle(DesignTokens.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-            } label: {
-                Text(buttonTitle).font(DesignTokens.fontCaptionMedium).foregroundStyle(Color.white)
-                    .padding(.horizontal, 12).padding(.vertical, 7)
-                    .background(RoundedRectangle(cornerRadius: DesignTokens.smallCornerRadius, style: .continuous).fill(DesignTokens.statusWarning))
+                Spacer()
             }
-            .buttonStyle(.plain)
+
+            HStack(spacing: 8) {
+                Button {
+                    Task {
+                        switch step {
+                        case .environmentCheck: await viewModel.beginEnvironmentCheck()
+                        case .measuringPoint: await viewModel.measureCurrentPoint()
+                        case .closedLoopVerifying: await viewModel.runClosedLoopVerification()
+                        default: break
+                        }
+                    }
+                } label: {
+                    Text(buttonTitle).font(DesignTokens.fontCaptionMedium).foregroundStyle(Color.white)
+                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .background(RoundedRectangle(cornerRadius: DesignTokens.smallCornerRadius, style: .continuous).fill(DesignTokens.statusWarning))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    Task { await viewModel.returnToSelectMic() }
+                } label: {
+                    Text("返回重选麦克风").font(DesignTokens.fontCaptionMedium).foregroundStyle(DesignTokens.textPrimary)
+                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .background(RoundedRectangle(cornerRadius: DesignTokens.smallCornerRadius, style: .continuous).fill(DesignTokens.surfaceControl))
+                }
+                .buttonStyle(.plain)
+
+                if issue == .outputNotReady || issue == .loopbackMismatch {
+                    Button {
+                        viewModel.openAudioCaptureSystemSettings()
+                    } label: {
+                        Text("打开系统声音设置").font(DesignTokens.fontCaptionMedium).foregroundStyle(DesignTokens.textSecondary)
+                            .padding(.horizontal, 10).padding(.vertical, 7)
+                            .background(RoundedRectangle(cornerRadius: DesignTokens.smallCornerRadius, style: .continuous).fill(DesignTokens.surfaceControl))
+                    }
+                    .buttonStyle(.plain)
+                } else if issue == .micSilent && viewModel.microphonePermissionState == .denied {
+                    Button {
+                        viewModel.openMicrophoneSystemSettings()
+                    } label: {
+                        Text("打开麦克风设置").font(DesignTokens.fontCaptionMedium).foregroundStyle(DesignTokens.textSecondary)
+                            .padding(.horizontal, 10).padding(.vertical, 7)
+                            .background(RoundedRectangle(cornerRadius: DesignTokens.smallCornerRadius, style: .continuous).fill(DesignTokens.surfaceControl))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Spacer()
+            }
         }
         .a3Card(borderColor: DesignTokens.statusWarning.opacity(0.6), borderWidth: 1.0)
     }

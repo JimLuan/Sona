@@ -53,9 +53,13 @@ public struct OnboardingView: View {
                     title: "声音优化权限",
                     subtitle: "允许软件接收并优化播放给音箱的声音",
                     isGranted: viewModel.audioCaptureGranted,
-                    actionLabel: "去授权"
+                    isChecking: viewModel.isCheckingAudioCapturePermission,
+                    isDenied: viewModel.audioCapturePermissionState == .denied,
+                    actionLabel: viewModel.audioCapturePermissionState == .denied ? "重新检测" : "去授权",
+                    secondarySettingsLabel: viewModel.audioCapturePermissionState == .denied ? "打开系统设置" : nil,
+                    secondarySettingsAction: { viewModel.openAudioCaptureSystemSettings() }
                 ) {
-                    viewModel.requestAudioCapturePermission()
+                    Task { await viewModel.requestAudioCapturePermission() }
                 }
 
                 permissionCard(
@@ -65,10 +69,37 @@ public struct OnboardingView: View {
                     subtitle: "仅在测音时听取房间声音，不录音、不上传",
                     isGranted: viewModel.microphoneGranted || viewModel.skippedMacMicrophoneForPhone,
                     grantedText: viewModel.skippedMacMicrophoneForPhone ? "将用手机扫码" : "已就绪",
-                    actionLabel: "去授权"
+                    isChecking: viewModel.isCheckingMicrophonePermission,
+                    isDenied: viewModel.microphonePermissionState == .denied && !viewModel.skippedMacMicrophoneForPhone,
+                    actionLabel: viewModel.microphonePermissionState == .denied ? "重新检测" : "去授权",
+                    secondarySettingsLabel: viewModel.microphonePermissionState == .denied ? "打开麦克风设置" : nil,
+                    secondarySettingsAction: { viewModel.openMicrophoneSystemSettings() }
                 ) {
-                    Task { await viewModel.requestMicrophonePermission() }
+                    if viewModel.microphonePermissionState == .denied {
+                        Task { await viewModel.refreshPermissions(autoAdvance: true) }
+                    } else {
+                        Task { await viewModel.requestMicrophonePermission() }
+                    }
                 }
+            }
+
+            if let errorMsg = viewModel.lastAudioErrorMessage, !errorMsg.isEmpty {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(DesignTokens.statusWarning)
+                    Text(errorMsg)
+                        .font(DesignTokens.fontCaption)
+                        .foregroundStyle(DesignTokens.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(
+                    RoundedRectangle(cornerRadius: DesignTokens.controlCornerRadius, style: .continuous)
+                        .fill(DesignTokens.statusWarning.opacity(0.10))
+                )
             }
 
             if !viewModel.microphoneGranted && !viewModel.skippedMacMicrophoneForPhone {
@@ -87,7 +118,7 @@ public struct OnboardingView: View {
 
             VStack(spacing: 10) {
                 Button {
-                    viewModel.completeOnboardingIfReady()
+                    Task { await viewModel.completeOnboardingIfReadyAsync() }
                 } label: {
                     Text("下一步")
                         .font(DesignTokens.fontBodySemibold)
@@ -120,7 +151,11 @@ public struct OnboardingView: View {
         subtitle: String,
         isGranted: Bool,
         grantedText: String = "已就绪",
+        isChecking: Bool = false,
+        isDenied: Bool = false,
         actionLabel: String,
+        secondarySettingsLabel: String? = nil,
+        secondarySettingsAction: (() -> Void)? = nil,
         action: @escaping () -> Void
     ) -> some View {
         HStack(spacing: 14) {
@@ -168,19 +203,42 @@ public struct OnboardingView: View {
                     Capsule()
                         .fill(DesignTokens.accentCalibrated.opacity(0.12))
                 )
-            } else {
-                Button(action: action) {
-                    Text(actionLabel)
-                        .font(DesignTokens.fontBodyMedium)
-                        .foregroundStyle(Color.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 7)
-                        .background(
-                            RoundedRectangle(cornerRadius: DesignTokens.smallCornerRadius, style: .continuous)
-                                .fill(DesignTokens.accentCalibrated)
-                        )
+            } else if isChecking {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("检测中…")
+                        .font(DesignTokens.fontCaptionMedium)
+                        .foregroundStyle(DesignTokens.textSecondary)
                 }
-                .buttonStyle(.plain)
+            } else {
+                HStack(spacing: 6) {
+                    if let secLabel = secondarySettingsLabel, let secAction = secondarySettingsAction {
+                        Button(action: secAction) {
+                            Text(secLabel)
+                                .font(DesignTokens.fontCaptionMedium)
+                                .foregroundStyle(DesignTokens.statusWarning)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(
+                                    RoundedRectangle(cornerRadius: DesignTokens.smallCornerRadius, style: .continuous)
+                                        .fill(DesignTokens.statusWarning.opacity(0.14))
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Button(action: action) {
+                        Text(actionLabel)
+                            .font(DesignTokens.fontBodyMedium)
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(
+                                RoundedRectangle(cornerRadius: DesignTokens.smallCornerRadius, style: .continuous)
+                                    .fill(isDenied ? DesignTokens.statusWarning : DesignTokens.accentCalibrated)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
             }
         }
         .frame(minHeight: 74)
@@ -213,7 +271,11 @@ public struct OnboardingView: View {
                     }
                 }
 
-                Text("系统目前正在保护音频输出，勾选后就能实时优化你的音箱声音。")
+                Text(
+                    (viewModel.lastAudioErrorMessage?.isEmpty == false)
+                        ? viewModel.lastAudioErrorMessage!
+                        : "系统目前正在保护音频输出，勾选后就能实时优化你的音箱声音。"
+                )
                     .font(DesignTokens.fontBody)
                     .foregroundStyle(DesignTokens.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)

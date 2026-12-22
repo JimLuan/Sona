@@ -158,10 +158,10 @@ public struct MenuBarPopoverView: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 4) {
                     popoverABButton(title: "已校准", isSelected: viewModel.isCalibratedB && !isDisconnectedOrUnavailable) {
-                        viewModel.setABMode(calibratedB: true)
+                        Task { await viewModel.setABModeAsync(calibratedB: true) }
                     }
                     popoverABButton(title: "原声", isSelected: !viewModel.isCalibratedB || isDisconnectedOrUnavailable) {
-                        viewModel.setABMode(calibratedB: false)
+                        Task { await viewModel.setABModeAsync(calibratedB: false) }
                     }
                 }
                 .padding(3)

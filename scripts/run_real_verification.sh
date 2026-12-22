@@ -152,13 +152,130 @@ echo "    exit=$L3_LIVE_EXIT elapsed=${L3_LIVE_ELAPSED}s"
 # (d) Layer 3b: Packaged .app Multi-State GUI Process Liveness Check
 # ------------------------------------------------------------------------
 echo ""
-echo ">>> [Layer 3d] Running packaged .app --run-live-gui-e2e (real window + real AX button clicks + 3-point live calibration + A/B audio)..."
+echo ">>> [Layer 3d] Running packaged .app --run-live-gui-e2e state matrix (isolated --profile-dir, real window + real AX clicks + screenshots)..."
 L3D_START=$(python3 -c "import time; print(time.time())")
-rm -rf "$ROOT_DIR/dist/gui-e2e"
+GUI_E2E_DIR="$ROOT_DIR/dist/gui-e2e"
+L3D_JSON="$TMP_DIR/layer3d_gui_e2e.json"
+rm -rf "$GUI_E2E_DIR" "$TMP_DIR/gui_e2e_profile_shared" "$TMP_DIR/gui_e2e_profile_m3a" "$TMP_DIR/gui_e2e_profile_m3b"
+mkdir -p "$GUI_E2E_DIR" "$TMP_DIR/gui_e2e_profile_shared" "$TMP_DIR/gui_e2e_profile_m3a" "$TMP_DIR/gui_e2e_profile_m3b"
+
+L3D_M1_EXIT=0
+L3D_M2_EXIT=0
+L3D_M3A_EXIT=0
+L3D_M3B_EXIT=0
+
+if [[ -x "$APP_BIN" ]]; then
+  "$APP_BIN" --run-live-gui-e2e "$GUI_E2E_DIR" --profile-dir "$TMP_DIR/gui_e2e_profile_shared" --gui-e2e-scenario matrix1_authorized_calibration --gui-e2e-report-name matrix1.json > "$TMP_DIR/layer3d_m1.out" 2> "$TMP_DIR/layer3d_m1.err" || L3D_M1_EXIT=$?
+  echo "    [Matrix 1: authorized cold start + 3-pt calibration + A/B] exit=$L3D_M1_EXIT"
+
+  if [[ $L3D_M1_EXIT -eq 0 ]]; then
+    "$APP_BIN" --run-live-gui-e2e "$GUI_E2E_DIR" --profile-dir "$TMP_DIR/gui_e2e_profile_shared" --gui-e2e-scenario matrix2_reentry_and_cancel --gui-e2e-report-name matrix2.json > "$TMP_DIR/layer3d_m2.out" 2> "$TMP_DIR/layer3d_m2.err" || L3D_M2_EXIT=$?
+  else
+    L3D_M2_EXIT=$L3D_M1_EXIT
+  fi
+  echo "    [Matrix 2: calibrated reentry + bypass/restart + cancel restore] exit=$L3D_M2_EXIT"
+
+  "$APP_BIN" --run-live-gui-e2e "$GUI_E2E_DIR" --profile-dir "$TMP_DIR/gui_e2e_profile_m3a" --gui-e2e-scenario matrix3_ungranted_onboarding --gui-e2e-simulate-ungranted --gui-e2e-report-name matrix3_ungranted.json > "$TMP_DIR/layer3d_m3a.out" 2> "$TMP_DIR/layer3d_m3a.err" || L3D_M3A_EXIT=$?
+  echo "    [Matrix 3a: cold ungranted onboarding] exit=$L3D_M3A_EXIT"
+
+  "$APP_BIN" --run-live-gui-e2e "$GUI_E2E_DIR" --profile-dir "$TMP_DIR/gui_e2e_profile_m3b" --gui-e2e-scenario matrix3_env_issue_recovery --gui-e2e-simulate-env-issue outputNotReady --gui-e2e-report-name matrix3_env_issue.json > "$TMP_DIR/layer3d_m3b.out" 2> "$TMP_DIR/layer3d_m3b.err" || L3D_M3B_EXIT=$?
+  echo "    [Matrix 3b: env issue outputNotReady + back to selectMic] exit=$L3D_M3B_EXIT"
+else
+  L3D_M1_EXIT=1; L3D_M2_EXIT=1; L3D_M3A_EXIT=1; L3D_M3B_EXIT=1
+fi
+
 L3D_EXIT=0
-"$APP_BIN" --run-live-gui-e2e "$ROOT_DIR/dist/gui-e2e" > "$TMP_DIR/layer3d_gui_e2e.json" 2> "$TMP_DIR/layer3d_gui_e2e.err" || L3D_EXIT=$?
+for rc in "$L3D_M1_EXIT" "$L3D_M2_EXIT" "$L3D_M3A_EXIT" "$L3D_M3B_EXIT"; do
+  if [[ "$rc" -eq 1 ]]; then
+    L3D_EXIT=1
+    break
+  elif [[ "$rc" -eq 2 ]] && [[ "$L3D_EXIT" -eq 0 ]]; then
+    L3D_EXIT=2
+  elif [[ "$rc" -ne 0 ]]; then
+    L3D_EXIT=1
+    break
+  fi
+done
+
+python3 - "$GUI_E2E_DIR" "$L3D_JSON" "$L3D_M1_EXIT" "$L3D_M2_EXIT" "$L3D_M3A_EXIT" "$L3D_M3B_EXIT" << 'L3DPY'
+import json, sys
+from pathlib import Path
+
+gui_dir = Path(sys.argv[1])
+out_json = Path(sys.argv[2])
+exits = {
+    "matrix1_authorized_calibration": int(sys.argv[3]),
+    "matrix2_reentry_and_cancel": int(sys.argv[4]),
+    "matrix3_ungranted_onboarding": int(sys.argv[5]),
+    "matrix3_env_issue_recovery": int(sys.argv[6]),
+}
+report_files = {
+    "matrix1_authorized_calibration": "matrix1.json",
+    "matrix2_reentry_and_cancel": "matrix2.json",
+    "matrix3_ungranted_onboarding": "matrix3_ungranted.json",
+    "matrix3_env_issue_recovery": "matrix3_env_issue.json",
+}
+expected_screenshots = [
+    "01_authorized_cold_empty.png",
+    "02_wizard_select_mac_mic.png",
+    "03_after_env_check_center.png",
+    "04_after_point1_center.png",
+    "05_after_point2_left.png",
+    "06_ab_workspace_calibrated.png",
+    "07_ab_playing_B.png",
+    "08_ab_playing_A.png",
+    "09_ab_tier_gentle.png",
+    "10_reentry_calibrated_main.png",
+    "11_bypassed_original.png",
+    "12_restored_calibrated_B.png",
+    "13_recalibrate_wizard_entry.png",
+    "14_after_cancel_restored_ab.png",
+    "15_cold_ungranted_onboarding.png",
+    "16_env_issue_output_not_ready.png",
+    "17_env_issue_back_to_select_mic.png",
+]
+scenarios = {}
+for name, fname in report_files.items():
+    fpath = gui_dir / fname
+    data = {}
+    if fpath.exists():
+        try:
+            data = json.loads(fpath.read_text(encoding="utf-8"))
+        except Exception as e:
+            data = {"error": str(e)}
+    scenarios[name] = {"exit_code": exits[name], "report": data}
+
+missing_or_empty_screenshots = []
+for shot in expected_screenshots:
+    sp = gui_dir / shot
+    if not sp.exists() or sp.stat().st_size <= 4096:
+        missing_or_empty_screenshots.append(shot)
+
+any_fail = any(rc not in (0, 2) for rc in exits.values())
+any_tcc = any(rc == 2 for rc in exits.values())
+if any_fail:
+    status = "failed"
+elif any_tcc:
+    status = "blocked_tcc"
+elif missing_or_empty_screenshots:
+    status = "failed"
+else:
+    status = "passed"
+
+summary = {
+    "status": status,
+    "overallPassed": status == "passed",
+    "screenshot_dir": str(gui_dir),
+    "expected_screenshot_count": len(expected_screenshots),
+    "missing_or_empty_screenshots": missing_or_empty_screenshots,
+    "scenarios": scenarios,
+}
+out_json.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "
+", encoding="utf-8")
+L3DPY
+
 L3D_ELAPSED=$(python3 -c "import time; print(f'{time.time() - $L3D_START:.3f}')")
-echo "    exit=$L3D_EXIT elapsed=${L3D_ELAPSED}s screenshots=$ROOT_DIR/dist/gui-e2e/"
+echo "    overall L3D exit=$L3D_EXIT elapsed=${L3D_ELAPSED}s screenshots=$GUI_E2E_DIR/"
 echo ""
 
 echo ">>> [Layer 3b] Running packaged .app GUI multi-state liveness checks..."
@@ -242,7 +359,7 @@ python3 - \
   "$L1_EXIT" "$L1_ELAPSED" "$L1_LOG" \
   "$PKG_EXIT" "$PKG_ELAPSED" "$HDI_EXIT" "$HDI_ELAPSED" "$APP_BUNDLE" "$DMG_PATH" \
   "$L2_EXIT" "$L2_ELAPSED" "$L2_JSON" \
-  "$L3_SELFTEST_EXIT" "$L3_SELFTEST_ELAPSED" "$L3_SELFTEST_JSON" "$L3_LIVE_EXIT" "$L3_LIVE_ELAPSED" "$L3_LIVE_JSON" "$GUI_RESULTS_TSV" \
+  "$L3_SELFTEST_EXIT" "$L3_SELFTEST_ELAPSED" "$L3_SELFTEST_JSON" "$L3_LIVE_EXIT" "$L3_LIVE_ELAPSED" "$L3_LIVE_JSON" "$L3D_EXIT" "$L3D_ELAPSED" "$L3D_JSON" "$GUI_RESULTS_TSV" \
   "$L4_ELAPSED" "$BEFORE_CRASHES_FILE" "$AFTER_CRASHES_FILE" "$UNIFIED_LOG_FILE" \
   << 'PY'
 import json
@@ -256,7 +373,7 @@ from pathlib import Path
     l1_exit, l1_elapsed, l1_log_path,
     pkg_exit, pkg_elapsed, hdi_exit, hdi_elapsed, app_bundle, dmg_path,
     l2_exit, l2_elapsed, l2_json_path,
-    l3_exit, l3_elapsed, l3_json_path, l3_live_exit, l3_live_elapsed, l3_live_json_path, gui_tsv_path,
+    l3_exit, l3_elapsed, l3_json_path, l3_live_exit, l3_live_elapsed, l3_live_json_path, l3d_exit, l3d_elapsed, l3d_json_path, gui_tsv_path,
     l4_elapsed, before_crashes_path, after_crashes_path, unified_log_path
 ) = sys.argv[1:]
 
@@ -266,6 +383,7 @@ hdi_exit = int(hdi_exit)
 l2_exit = int(l2_exit)
 l3_exit = int(l3_exit)
 l3_live_exit = int(l3_live_exit)
+l3d_exit = int(l3d_exit)
 
 # Parse Layer 1 swift test output
 l1_text = Path(l1_log_path).read_text(encoding="utf-8", errors="replace") if Path(l1_log_path).exists() else ""
@@ -345,6 +463,22 @@ elif raw_live_st in ("tcc_blocked", "acoustic_coupling_low") and l3_live_exit ==
 else:
     l3_live_status = "FAIL"
 
+# Parse Layer 3d Live GUI State-Matrix E2E
+l3d_data = {}
+if Path(l3d_json_path).exists():
+    try:
+        l3d_data = json.loads(Path(l3d_json_path).read_text(encoding="utf-8"))
+    except Exception as e:
+        l3d_data = {"status": "failed", "error": str(e)}
+raw_l3d_st = l3d_data.get("status", "failed")
+l3d_missing_shots = l3d_data.get("missing_or_empty_screenshots", [])
+if raw_l3d_st == "passed" and l3d_exit == 0 and len(l3d_missing_shots) == 0:
+    l3d_status = "PASS"
+elif raw_l3d_st == "blocked_tcc" and l3d_exit == 2:
+    l3d_status = "BLOCKED_TCC"
+else:
+    l3d_status = "FAIL"
+
 # Parse Layer 3b GUI liveness
 gui_states = []
 if Path(gui_tsv_path).exists():
@@ -397,6 +531,8 @@ if l3_selftest_status == "FAIL":
     hard_failures.append("Layer 3a (packaged .app --run-real-selftest)")
 if l3_live_status == "FAIL":
     hard_failures.append("Layer 3c (real audible loopback & non-snapshot wizard)")
+if l3d_status == "FAIL":
+    hard_failures.append("Layer 3d (live GUI state-matrix E2E & screenshots)")
 if gui_status != "PASS":
     hard_failures.append("Layer 3b (packaged .app GUI liveness)")
 if l4_status != "PASS":
@@ -407,7 +543,7 @@ tcc_blocked_items = [k for k, v in l3_items.items() if v == "BLOCKED_TCC"]
 if hard_failures:
     overall_status = "FAIL"
     final_exit_code = 1
-elif tcc_blocked_items or l3_selftest_status == "BLOCKED_TCC" or l3_live_status in ("BLOCKED_TCC", "ACOUSTIC_COUPLING_LOW"):
+elif tcc_blocked_items or l3_selftest_status == "BLOCKED_TCC" or l3_live_status in ("BLOCKED_TCC", "ACOUSTIC_COUPLING_LOW") or l3d_status == "BLOCKED_TCC":
     overall_status = "BLOCKED_TCC"
     final_exit_code = 2
 else:
@@ -471,6 +607,12 @@ report = {
             "elapsed_sec": float(l3_live_elapsed),
             "details": l3_live_data,
         },
+        "layer3d_live_gui_state_matrix": {
+            "status": l3d_status,
+            "exit_code": l3d_exit,
+            "elapsed_sec": float(l3d_elapsed),
+            "details": l3d_data,
+        },
         "layer3b_gui_liveness": {
             "status": gui_status,
             "states": gui_states,
@@ -533,6 +675,7 @@ lines += [
     f"| Layer 2: LAN HTTPS 真实 TLS 端到端 | **{l2_status}** | {l2_elapsed}s | 4 项检查（鉴权/`/status`/>=1MB 校验/断连恢复） |",
     f"| Layer 3a: 打包 `.app --run-real-selftest` | **{l3_selftest_status}** | {l3_elapsed}s | devices={l3_items['devices']}, mic={l3_items['localMicCapture']}, tap={l3_items['processTap']}, lan={l3_items['lanWebMic']}, dsp={l3_items['heterogeneousClosedLoop192kTo48k']} |",
     f"| Layer 3c: 真播音→空气→真录回 & 真实向导全链路 | **{l3_live_status}** | {l3_live_elapsed}s | 粉红抬升=+{l3_live_data.get('audibleDeltaDB', 0):.1f}dB, 参考曲抬升=+{l3_live_data.get('referenceTrackDeltaDB', 0):.1f}dB, 实测房间SNR={l3_live_data.get('realRoomSNRDB', 0):.1f}dB, 向导={l3_live_data.get('wizardStatusText', 'N/A')} |",
+    f"| Layer 3d: 真窗口 4 场景状态矩阵 E2E & 17 屏截图 | **{l3d_status}** | {l3d_elapsed}s | 缺失/空截图={len(l3d_missing_shots)}/{l3d_data.get('expected_screenshot_count', 17)}, 场景={len(l3d_data.get('scenarios', {}))} |",
     f"| Layer 3b: 打包 `.app` 5 态 GUI 存活校验 | **{gui_status}** | {sum(s['elapsed_sec'] for s in gui_states):.3f}s | {sum(1 for s in gui_states if s['status']=='PASS')}/{len(gui_states)} 状态存活并干净退出 |",
     f"| Layer 4: 崩溃看门狗 & Unified Log 审计 | **{l4_status}** | {l4_elapsed}s | 新增崩溃={len(new_crashes)}, 日志违规={total_log_violations}（扫描 {len(log_lines)} 行） |",
     "",
