@@ -199,30 +199,35 @@ struct AcousticDSPTests {
         #expect(abs(track[track.count - 1]) < 1e-4)
     }
 
-    @Test("PEQSolver enforces minQ >= 2.5, combined cascaded cut caps (-5/-7.5/-10.5 dB), and 1.2 dB/oct bass warmth")
+    @Test("PEQSolver enforces Harman target curve, F3 rolloff adaptation, minQ >= 2.0, 3.0x over-cut penalty, and -8/-12.5/-16 dB combined cut caps")
     func peqSolverCombinedCutCapAndMinQ() {
-        #expect(PEQSolver.minQ == 2.5)
-        #expect(PEQSolver.naturalTiltDBPerOctave == 1.2)
-        #expect(PEQSolver.overCutPenaltyWeight >= 2.0)
+        #expect(PEQSolver.minQ == 2.0)
+        #expect(PEQSolver.overCutPenaltyWeight == 3.0)
+        #expect(abs(PEQSolver.harmanTargetOffsetDB(at: 100.0) - 3.5) < 1e-6)
+        #expect(abs(PEQSolver.harmanTargetOffsetDB(at: 300.0) - 0.5) < 1e-6)
+        let slopePerOct = (PEQSolver.harmanTargetOffsetDB(at: 16_000.0) - PEQSolver.harmanTargetOffsetDB(at: 500.0)) / 5.0
+        #expect(abs(slopePerOct - (-0.5)) < 1e-6)
 
         let grid = Deconvolver.canonicalFrequencyGrid()
-        // Clustered bass peaks mimicking real room boom (88 Hz, 127 Hz, 145 Hz, 195 Hz)
+        // Clustered bass peaks mimicking strong room boom (88 Hz, 127 Hz, 145 Hz, 195 Hz) + 380 Hz SBIR dip
         let mags = grid.map { f -> Double in
             var db = 0.0
-            db += 12.0 * exp(-pow(log2(f / 88.9) / 0.14, 2.0))
-            db += 11.5 * exp(-pow(log2(f / 126.9) / 0.16, 2.0))
-            db += 9.5 * exp(-pow(log2(f / 145.5) / 0.15, 2.0))
-            db += 6.0 * exp(-pow(log2(f / 194.9) / 0.14, 2.0))
+            db += 16.0 * exp(-pow(log2(f / 88.9) / 0.14, 2.0))
+            db += 15.5 * exp(-pow(log2(f / 126.9) / 0.16, 2.0))
+            db += 13.0 * exp(-pow(log2(f / 145.5) / 0.15, 2.0))
+            db += 7.0 * exp(-pow(log2(f / 194.9) / 0.14, 2.0))
+            db -= 8.0 * exp(-pow(log2(f / 380.0) / 0.12, 2.0)) // 380 Hz SBIR must not bias 500-2000 Hz reference
             return db
         }
         let roomCurve = FrequencyResponseCurve(frequenciesHz: grid, magnitudesDB: mags)
+        #expect(abs(PEQSolver.midbandReferenceDB(from: roomCurve)) < 0.2)
         let solved = PEQSolver.solveAllPresets(response: roomCurve, sampleRate: 48_000.0)
         let denseLowGrid = Deconvolver.canonicalFrequencyGrid(count: 256, minHz: 25.0, maxHz: 300.0)
 
         let expectedCaps: [CalibrationIntensity: Double] = [
-            .gentle: -5.0,
-            .standard: -7.5,
-            .strong: -10.5,
+            .gentle: -8.0,
+            .standard: -12.5,
+            .strong: -16.0,
         ]
 
         for tier in CalibrationIntensity.allCases {
@@ -232,7 +237,7 @@ struct AcousticDSPTests {
             #expect(!preset.sections.isEmpty)
 
             for s in preset.sections {
-                #expect(s.q >= 2.5 - 1e-6)
+                #expect(s.q >= 2.0 - 1e-6)
                 #expect(s.gainDB <= 0.0)
             }
 
@@ -246,11 +251,11 @@ struct AcousticDSPTests {
                 #expect(shift <= 0.51)
             }
 
-            // Also verify ClosedLoopRefiner.refineSectionsOnce obeys minQ >= 2.5 and combined cut cap
+            // Also verify ClosedLoopRefiner.refineSectionsOnce obeys minQ >= 2.0 and combined cut cap
             let aggressiveLowQ = [
-                BiquadSection(frequencyHz: 88.9, gainDB: -6.0, q: 1.4),
-                BiquadSection(frequencyHz: 112.0, gainDB: -6.0, q: 1.5),
-                BiquadSection(frequencyHz: 135.0, gainDB: -5.0, q: 1.8),
+                BiquadSection(frequencyHz: 88.9, gainDB: -9.0, q: 1.2),
+                BiquadSection(frequencyHz: 112.0, gainDB: -9.0, q: 1.3),
+                BiquadSection(frequencyHz: 135.0, gainDB: -8.0, q: 1.5),
             ]
             let refined = ClosedLoopRefiner.refineSectionsOnce(
                 sections: aggressiveLowQ,
@@ -261,7 +266,7 @@ struct AcousticDSPTests {
                 sampleRate: 48_000.0
             )
             for s in refined {
-                #expect(s.q >= 2.5 - 1e-6)
+                #expect(s.q >= 2.0 - 1e-6)
                 #expect(s.gainDB <= 0.0)
             }
             let minRefinedCombined = denseLowGrid
@@ -300,5 +305,31 @@ struct AcousticDSPTests {
             out[i] = Float(y)
         }
         return out
+    }
+
+    @Test("PEQSolver.detectLowFrequencyCutoffHz distinguishes compact soundbar F3, floorstander F3, and localized SBIR dips")
+    func lowFrequencyCutoffDetectionCases() {
+        let grid = Deconvolver.canonicalFrequencyGrid()
+
+        // 1. Compact soundbar with 75 Hz 4th-order Butterworth HPF
+        let soundbarMags = grid.map { f in -10.0 * log10(1.0 + pow(75.0 / f, 8.0)) }
+        let soundbarCurve = FrequencyResponseCurve(frequenciesHz: grid, magnitudesDB: soundbarMags)
+        let soundbarF3 = PEQSolver.detectLowFrequencyCutoffHz(from: soundbarCurve)
+        #expect(soundbarF3 >= 65.0 && soundbarF3 <= 85.0)
+        let soundbarTarget = PEQSolver.buildTargetCurve(from: soundbarCurve)
+        // Below F3, target tracks speaker roll-off rather than demanding unreachable +3.5 dB sub-bass
+        #expect((soundbarTarget.magnitudeDB(at: 35.0) ?? 0.0) <= (soundbarCurve.magnitudeDB(at: 35.0) ?? 0.0) + 0.5)
+
+        // 2. Floorstander / subwoofer with 30 Hz 4th-order Butterworth HPF
+        let towerMags = grid.map { f in -10.0 * log10(1.0 + pow(30.0 / f, 8.0)) }
+        let towerCurve = FrequencyResponseCurve(frequenciesHz: grid, magnitudesDB: towerMags)
+        let towerF3 = PEQSolver.detectLowFrequencyCutoffHz(from: towerCurve)
+        #expect(towerF3 >= 25.0 && towerF3 <= 38.0)
+
+        // 3. Localized -14 dB SBIR dip at 90 Hz that recovers below 60 Hz must NOT falsely trigger F3
+        let sbirMags = grid.map { f in -14.0 * exp(-pow(log2(f / 90.0) / 0.10, 2.0)) }
+        let sbirCurve = FrequencyResponseCurve(frequenciesHz: grid, magnitudesDB: sbirMags)
+        let sbirF3 = PEQSolver.detectLowFrequencyCutoffHz(from: sbirCurve)
+        #expect(sbirF3 == PEQSolver.minFilterHz)
     }
 }

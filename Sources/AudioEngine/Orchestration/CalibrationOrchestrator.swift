@@ -191,7 +191,9 @@ public struct DefaultCalibrationAcousticAnalyzer: CalibrationAcousticAnalyzing, 
         let sr = (H_A_avg.sampleRate > 0 && H_A_avg.sampleRate.isFinite)
             ? H_A_avg.sampleRate
             : Self.analysisSampleRate
-        let evalGrid = Deconvolver.canonicalFrequencyGrid(count: 128, minHz: 25.0, maxHz: 300.0)
+        let lfCutoffHz = PEQSolver.detectLowFrequencyCutoffHz(from: H_A_avg)
+        let effectiveMinHz = min(PEQSolver.maxFilterHz - 5.0, max(PEQSolver.minFilterHz, lfCutoffHz))
+        let evalGrid = Deconvolver.canonicalFrequencyGrid(count: 128, minHz: effectiveMinHz, maxHz: 300.0)
 
         let midbandOffsetDB = ClosedLoopRefiner.computeMidbandOffsetDB(
             H_A_center: H_A_center,
@@ -204,7 +206,9 @@ public struct DefaultCalibrationAcousticAnalyzer: CalibrationAcousticAnalyzing, 
                 H_A_avg: H_A_avg,
                 H_A_center: H_A_center,
                 H_B_center: H_B_center,
-                midbandOffsetDB: midbandOffsetDB
+                midbandOffsetDB: midbandOffsetDB,
+                appliedSections: currentPreset.sections,
+                sampleRate: sr
             )
 
         let deepest = evalGrid
@@ -233,7 +237,7 @@ public struct DefaultCalibrationAcousticAnalyzer: CalibrationAcousticAnalyzing, 
             ? max(0, min(100, Int(((stdBefore - stdAfter) / stdBefore * 100.0).rounded())))
             : 0
 
-        let midHighFreqs = H_A_avg.frequenciesHz.filter { $0 >= 400.0 && $0 <= 12_000.0 }
+        let midHighFreqs = H_A_avg.frequenciesHz.filter { $0 >= 400.0 && $0 <= 4_000.0 }
         let midHighDeltaDB = midHighFreqs.map {
             abs((H_B_est.magnitudeDB(at: $0) ?? 0.0) - (H_A_avg.magnitudeDB(at: $0) ?? 0.0))
         }.max() ?? 0.0

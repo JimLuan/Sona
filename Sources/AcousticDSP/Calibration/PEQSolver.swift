@@ -6,9 +6,15 @@ import Foundation
 public enum PEQSolver {
     public static let minFilterHz: Double = 25.0
     public static let maxFilterHz: Double = 300.0
-    public static let minQ: Double = 2.5
-    public static let naturalTiltDBPerOctave: Double = 1.2
-    public static let overCutPenaltyWeight: Double = 2.5
+    public static let minQ: Double = 2.0
+    public static let harmanTarget100HzBoostDB: Double = 3.5
+    public static let harmanTarget300HzOffsetDB: Double = 0.5
+    public static let harmanHighBandSlopeDBPerOctave: Double = -0.5
+    public static let midbandReferenceMinHz: Double = 500.0
+    public static let midbandReferenceMaxHz: Double = 2_000.0
+    public static let lfCutoffScanMaxHz: Double = 150.0
+    public static let lfCutoffDropThresholdDB: Double = -10.0
+    public static let overCutPenaltyWeight: Double = 3.0
     public static let maxHighBandDeviationDB: Double = 0.5
 
     // MARK: - RBJ Peaking EQ Biquad Math
@@ -106,12 +112,139 @@ public enum PEQSolver {
         return total
     }
 
-    // MARK: - Natural Tilt Target Curve
+    // MARK: - Harman / B&K In-Room Target Curve & F3 Roll-Off Detection
 
-    /// Builds the Natural Tilt target curve T(f):
-    /// - Anchored at median(300..1000 Hz) above 300 Hz to preserve original mid/high timbre
-    /// - Gentle +1.2 dB/oct natural bass warmth rising toward low frequencies below 300 Hz
-    /// - Follows natural speaker roll-off below detected f_rolloff (25-65 Hz, fallback 40 Hz)
+    /// Median midband reference level over 500 Hz - 2000 Hz (avoids 300-500 Hz desktop SBIR dip bias).
+    public static func midbandReferenceDB(from response: FrequencyResponseCurve) -> Double {
+        let freqs = response.frequenciesHz
+        let mags = response.magnitudesDB
+        guard freqs.count == mags.count, !freqs.isEmpty else { return 0.0 }
+
+        var refSamples: [Double] = []
+        for i in 0..<freqs.count {
+            let f = freqs[i]
+            let m = mags[i]
+            if f >= midbandReferenceMinHz && f <= midbandReferenceMaxHz && m.isFinite {
+                refSamples.append(m)
+            }
+        }
+        if refSamples.isEmpty {
+            refSamples = mags.filter(\.isFinite)
+        }
+        guard !refSamples.isEmpty else { return 0.0 }
+        refSamples.sort()
+        let mid = refSamples.count / 2
+        if refSamples.count % 2 == 1 {
+            return refSamples[mid]
+        }
+        return 0.5 * (refSamples[mid - 1] + refSamples[mid])
+    }
+
+    /// Industry-standard Harman / B&K in-room target offset relative to 500-2000 Hz midband reference:
+    /// - ~ +3.5 dB at 100 Hz (gentle +0.5 dB/oct sub-bass shelf below 100 Hz, capped at +4.5 dB)
+    /// - Smooth log-frequency transition from +3.5 dB at 100 Hz to +0.5 dB at 300 Hz
+    /// - Gentle -0.5 dB/oct downward tilt from 300/400 Hz to 20 kHz
+    public static func harmanTargetOffsetDB(at frequencyHz: Double) -> Double {
+        let f = max(20.0, frequencyHz)
+        if f <= 100.0 {
+            return harmanTarget100HzBoostDB
+        } else if f <= 300.0 {
+            let t = log2(f / 100.0) / log2(300.0 / 100.0)
+            return harmanTarget100HzBoostDB + (harmanTarget300HzOffsetDB - harmanTarget100HzBoostDB) * t
+        } else {
+            return harmanTarget300HzOffsetDB + harmanHighBandSlopeDBPerOctave * log2(f / 300.0)
+        }
+    }
+
+    /// Automatically detects the speaker physical low-frequency roll-off knee `lfCutoffHz` (F3):
+    /// Scans downward from 150 Hz for sustained monotonic roll-off below `lRef - 10 dB`,
+    /// then traces back up to the physical -3 dB knee (e.g., ~75 Hz for compact soundbars,
+    /// ~25-35 Hz for full-range floorstanders/subwoofers).
+    public static func detectLowFrequencyCutoffHz(
+        from response: FrequencyResponseCurve
+    ) -> Double {
+        let freqs = response.frequenciesHz
+        let mags = response.magnitudesDB
+        guard freqs.count == mags.count, !freqs.isEmpty else { return minFilterHz }
+
+        let lRef = midbandReferenceDB(from: response)
+        let dropThreshold = lRef + lfCutoffDropThresholdDB // lRef - 10.0 dB
+        let f3Threshold = lRef - 3.0
+
+        var lowPoints: [(f: Double, db: Double)] = []
+        for i in 0..<freqs.count {
+            let f = freqs[i]
+            let m = mags[i]
+            if f <= lfCutoffScanMaxHz && m.isFinite {
+                lowPoints.append((f: f, db: m))
+            }
+        }
+        guard !lowPoints.isEmpty else { return minFilterHz }
+        lowPoints.sort { $0.f < $1.f }
+
+        // Find highest index <= 150 Hz below which ALL points stay <= lRef - 10 dB (sustained roll-off)
+        var dropIdx: Int?
+        for i in stride(from: lowPoints.count - 1, through: 0, by: -1) {
+            if lowPoints[i].db <= dropThreshold {
+                var allBelow = true
+                for j in 0...i {
+                    if lowPoints[j].db > dropThreshold {
+                        allBelow = false
+                        break
+                    }
+                }
+                if allBelow {
+                    // Verify overall falling / non-recovering roll-off trend (tolerant of deep noise floor ripple)
+                    let monotonicOK: Bool
+                    if i >= 2 {
+                        let lowerHalfCount = max(1, (i + 1) / 2)
+                        let lowerHalfMean = lowPoints[0..<lowerHalfCount].map(\.db).reduce(0.0, +) / Double(lowerHalfCount)
+                        monotonicOK = lowerHalfMean <= lowPoints[i].db + 1.5 && lowPoints[0].db <= lowPoints[i].db + 2.0
+                    } else {
+                        monotonicOK = true
+                    }
+                    if monotonicOK {
+                        dropIdx = i
+                        break
+                    }
+                }
+            }
+        }
+
+        guard let dIdx = dropIdx else {
+            return minFilterHz
+        }
+
+        let fDrop10 = lowPoints[dIdx].f
+        let maxWalkHz = min(lfCutoffScanMaxHz, fDrop10 * 1.65)
+        var kneeHz = min(lfCutoffScanMaxHz, fDrop10 * 1.3)
+
+        // Walk upward from the -10 dB point to locate the physical F3 (-3 dB) knee
+        if dIdx + 1 < lowPoints.count {
+            for k in (dIdx + 1)..<lowPoints.count {
+                let cur = lowPoints[k]
+                if cur.f > maxWalkHz { break }
+                if cur.db >= f3Threshold {
+                    let prev = lowPoints[k - 1]
+                    let denom = cur.db - prev.db
+                    if denom > 1e-6 {
+                        let frac = max(0.0, min(1.0, (f3Threshold - prev.db) / denom))
+                        kneeHz = exp(log(prev.f) + frac * (log(cur.f) - log(prev.f)))
+                    } else {
+                        kneeHz = cur.f
+                    }
+                    break
+                }
+            }
+        }
+
+        return min(lfCutoffScanMaxHz, max(minFilterHz, kneeHz))
+    }
+
+    /// Builds the industry-standard Harman / B&K In-Room target curve T(f) with F3 speaker roll-off adaptation:
+    /// - Anchored at 500 Hz - 2000 Hz median midband reference (avoids 300-500 Hz SBIR dip bias)
+    /// - +3.5 dB at 100 Hz transitioning smoothly to +0.5 dB at 300 Hz, then -0.5 dB/oct to 20 kHz
+    /// - Below detected physical `lfCutoffHz`, naturally tracks speaker roll-off without penalizing unreachable sub-bass
     public static func buildTargetCurve(
         from response: FrequencyResponseCurve
     ) -> FrequencyResponseCurve {
@@ -120,42 +253,19 @@ public enum PEQSolver {
             return response
         }
 
-        // Reference level L_ref = median over 300-1000 Hz
-        var refSamples: [Double] = []
-        for i in 0..<freqs.count where freqs[i] >= 300.0 && freqs[i] <= 1_000.0 {
-            refSamples.append(response.magnitudesDB[i])
-        }
-        refSamples.sort()
-        let lRef: Double
-        if !refSamples.isEmpty {
-            lRef = refSamples[refSamples.count / 2]
-        } else {
-            let sorted = response.magnitudesDB.sorted()
-            lRef = sorted[sorted.count / 2]
-        }
-
-        // Detect natural low-frequency roll-off knee f_rolloff in 25-65 Hz (scan downward)
-        var fRolloff = 40.0
-        for i in stride(from: freqs.count - 1, through: 0, by: -1) {
-            let f = freqs[i]
-            if f >= 25.0 && f <= 65.0 && response.magnitudesDB[i] < lRef - 6.0 {
-                fRolloff = f
-                break
-            }
-        }
-
+        let lRef = midbandReferenceDB(from: response)
+        let lfCutoffHz = detectLowFrequencyCutoffHz(from: response)
         var targetMags = [Double](repeating: lRef, count: freqs.count)
-        let tiltAtRolloff = lRef + naturalTiltDBPerOctave * log2(300.0 / max(fRolloff, 20.0))
 
         for i in 0..<freqs.count {
             let f = freqs[i]
-            if f >= 300.0 {
-                targetMags[i] = lRef
-            } else if f >= fRolloff {
-                targetMags[i] = lRef + naturalTiltDBPerOctave * log2(300.0 / f)
+            let harmanDB = lRef + harmanTargetOffsetDB(at: f)
+            if f >= lfCutoffHz {
+                targetMags[i] = harmanDB
             } else {
-                // Below speaker roll-off knee, do not set an unreachable high target
-                targetMags[i] = min(tiltAtRolloff, response.magnitudesDB[i])
+                // Below speaker physical F3 roll-off knee, follow speaker roll-off naturally
+                let respDB = response.magnitudesDB[i]
+                targetMags[i] = respDB.isFinite ? min(harmanDB, respDB) : harmanDB
             }
         }
 
@@ -175,7 +285,9 @@ public enum PEQSolver {
         sampleRate: Double = 48_000.0
     ) -> (preset: FilterPreset, targetCurve: FrequencyResponseCurve) {
         let target = buildTargetCurve(from: response)
-        let grid = Deconvolver.canonicalFrequencyGrid(count: 128, minHz: minFilterHz, maxHz: maxFilterHz)
+        let lfCutoffHz = detectLowFrequencyCutoffHz(from: response)
+        let effectiveMinHz = min(maxFilterHz - 5.0, max(minFilterHz, lfCutoffHz))
+        let grid = Deconvolver.canonicalFrequencyGrid(count: 128, minHz: effectiveMinHz, maxHz: maxFilterHz)
         let respGrid = grid.map { response.magnitudeDB(at: $0) ?? 0.0 }
         let targetGrid = grid.map { target.magnitudeDB(at: $0) ?? 0.0 }
 
@@ -213,14 +325,35 @@ public enum PEQSolver {
                 respGrid: respGrid,
                 targetGrid: targetGrid,
                 grid: grid,
+                minHz: effectiveMinHz,
                 intensity: intensity,
                 sampleRate: sampleRate,
-                iterations: 3
+                iterations: 4
             )
         }
 
         sections = mergeRedundantSections(sections, intensity: intensity)
+        if !sections.isEmpty {
+            coordinateDescent(
+                sections: &sections,
+                respGrid: respGrid,
+                targetGrid: targetGrid,
+                grid: grid,
+                minHz: effectiveMinHz,
+                intensity: intensity,
+                sampleRate: sampleRate,
+                iterations: 2
+            )
+        }
         enforceCombinedCutCap(sections: &sections, intensity: intensity, sampleRate: sampleRate)
+        enforceOverCutGuard(
+            sections: &sections,
+            response: response,
+            target: target,
+            evalGrid: grid,
+            intensity: intensity,
+            sampleRate: sampleRate
+        )
         enforceHighBandIsolation(sections: &sections, intensity: intensity, sampleRate: sampleRate)
         enforceCombinedCutCap(sections: &sections, intensity: intensity, sampleRate: sampleRate)
         sections.sort { $0.frequencyHz < $1.frequencyHz }
@@ -277,6 +410,10 @@ public enum PEQSolver {
             let currentDip = max(0.0, targetGrid[i] - hPred)
             let overCut = max(0.0, currentDip - preExistingDip)
             cost += underCut * underCut + overCutPenaltyWeight * overCut * overCut
+            if overCut > 1.2 {
+                let excessOver = overCut - 1.2
+                cost += 30.0 * excessOver * excessOver
+            }
             if filterDB < combinedCap {
                 let excessCut = combinedCap - filterDB
                 cost += 120.0 * excessCut * excessCut
@@ -314,6 +451,7 @@ public enum PEQSolver {
         respGrid: [Double],
         targetGrid: [Double],
         grid: [Double],
+        minHz: Double,
         intensity: CalibrationIntensity,
         sampleRate: Double,
         iterations: Int
@@ -336,7 +474,7 @@ public enum PEQSolver {
             for idx in 0..<sections.count {
                 for mult in fSteps {
                     let cur = sections[idx]
-                    let candF = min(maxFilterHz, max(minFilterHz, cur.frequencyHz * mult))
+                    let candF = min(maxFilterHz, max(minHz, cur.frequencyHz * mult))
                     sections[idx] = BiquadSection(id: cur.id, frequencyHz: candF, gainDB: cur.gainDB, q: cur.q)
                     let c = objective(sections: sections, respGrid: respGrid, targetGrid: targetGrid, grid: grid, intensity: intensity, sampleRate: sampleRate)
                     if c < bestCost { bestCost = c } else { sections[idx] = cur }
@@ -385,7 +523,7 @@ public enum PEQSolver {
     }
 
     /// Enforces `q >= minQ` and hard-caps combined cascaded attenuation across 25–300 Hz
-    /// to `intensity.maxCombinedCutDB` (-5.0 / -7.5 / -10.5 dB).
+    /// to `intensity.maxCombinedCutDB` (-8.0 / -12.5 / -16.0 dB).
     public static func enforceCombinedCutCap(
         sections: inout [BiquadSection],
         intensity: CalibrationIntensity,
@@ -459,6 +597,59 @@ public enum PEQSolver {
                 } else {
                     sections[idx] = BiquadSection(id: s.id, frequencyHz: s.frequencyHz, gainDB: s.gainDB * 0.85, q: s.q)
                 }
+            }
+        }
+    }
+
+    /// Prevents wide filter skirts from cutting normal bass below the Harman target curve (> maxOverCutDB).
+    /// Tightens Q first (surgical mode focus) before gently pulling back gain if Q is already at maxQ.
+    public static func enforceOverCutGuard(
+        sections: inout [BiquadSection],
+        response: FrequencyResponseCurve,
+        target: FrequencyResponseCurve,
+        evalGrid: [Double],
+        intensity: CalibrationIntensity,
+        sampleRate: Double = 48_000.0,
+        maxOverCutDB: Double = 1.35
+    ) {
+        guard !sections.isEmpty, !evalGrid.isEmpty else { return }
+        let respGrid = evalGrid.map { response.magnitudeDB(at: $0) ?? 0.0 }
+        let targetGrid = evalGrid.map { target.magnitudeDB(at: $0) ?? 0.0 }
+
+        for _ in 0..<16 {
+            var worstOverCut = 0.0
+            var worstFreq = evalGrid[0]
+            for i in 0..<evalGrid.count {
+                let f = evalGrid[i]
+                let filterDB = combinedMagnitudeDB(of: sections, at: f, sampleRate: sampleRate)
+                let hPred = respGrid[i] + filterDB
+                let preExistingDip = max(0.0, targetGrid[i] - respGrid[i])
+                let currentDip = max(0.0, targetGrid[i] - hPred)
+                let overCut = max(0.0, currentDip - preExistingDip)
+                if overCut > worstOverCut {
+                    worstOverCut = overCut
+                    worstFreq = f
+                }
+            }
+            if worstOverCut <= maxOverCutDB { break }
+
+            // Find the section contributing the most attenuation at worstFreq
+            var worstIdx: Int?
+            var worstContrib = 0.0
+            for i in sections.indices {
+                let c = magnitudeDB(of: sections[i], at: worstFreq, sampleRate: sampleRate)
+                if c < worstContrib {
+                    worstContrib = c
+                    worstIdx = i
+                }
+            }
+            guard let idx = worstIdx else { break }
+            let s = sections[idx]
+            if s.q < intensity.maxQ * 0.96 {
+                let nextQ = min(intensity.maxQ, s.q * 1.15)
+                sections[idx] = BiquadSection(id: s.id, frequencyHz: s.frequencyHz, gainDB: s.gainDB, q: nextQ)
+            } else {
+                sections[idx] = BiquadSection(id: s.id, frequencyHz: s.frequencyHz, gainDB: min(0.0, s.gainDB * 0.94), q: s.q)
             }
         }
     }

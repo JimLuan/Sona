@@ -72,9 +72,9 @@ public enum CalibrationIntensity: String, Codable, Sendable, CaseIterable, Equat
     /// Hard cap on combined cascaded attenuation across 25–300 Hz (negative dB).
     public var maxCombinedCutDB: Double {
         switch self {
-        case .gentle: return -5.0
-        case .standard: return -7.5
-        case .strong: return -10.5
+        case .gentle: return -8.0
+        case .standard: return -12.5
+        case .strong: return -16.0
         }
     }
 

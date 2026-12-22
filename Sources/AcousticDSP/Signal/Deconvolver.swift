@@ -238,11 +238,21 @@ public enum Deconvolver {
         let snrDB = min(90.0, 10.0 * log10(bandSNRLin))
         let coherence = cohCount > 0 ? (cohSum / Double(cohCount)) : 0.0
 
-        // 9. Variable fractional-octave smoothing (1/12 oct <= 300 Hz, 1/6 oct > 300 Hz)
+        // 9. Industry-standard variable fractional-octave smoothing (REW / Genelec GLM):
+        //    <= 300 Hz: 1/12 oct (high-resolution room mode localization)
+        //    300-500 Hz: 1/6 oct (transition band)
+        //    > 500 Hz: 1/3 oct (psychoacoustic perceptual reference)
         let grid = canonicalFrequencyGrid()
         var magsDB = [Double](repeating: 0.0, count: grid.count)
         for (idx, f) in grid.enumerated() {
-            let octFrac = f <= 300.0 ? (1.0 / 12.0) : (1.0 / 6.0)
+            let octFrac: Double
+            if f <= 300.0 {
+                octFrac = 1.0 / 12.0
+            } else if f <= 500.0 {
+                octFrac = 1.0 / 6.0
+            } else {
+                octFrac = 1.0 / 3.0
+            }
             let halfFactor = pow(2.0, octFrac * 0.5)
             let fLow = f / halfFactor
             let fHigh = f * halfFactor

@@ -72,6 +72,32 @@ struct RealAcousticPhysicsClosedLoopTests {
             self.a2 = (1.0 - alpha) / a0
         }
 
+        init(highPassCutoffHz: Double, q: Double, sampleRate: Double) {
+            let omega = 2.0 * Double.pi * highPassCutoffHz / sampleRate
+            let sinW = sin(omega)
+            let cosW = cos(omega)
+            let alpha = sinW / (2.0 * q)
+            let a0 = 1.0 + alpha
+            self.b0 = ((1.0 + cosW) * 0.5) / a0
+            self.b1 = (-(1.0 + cosW)) / a0
+            self.b2 = ((1.0 + cosW) * 0.5) / a0
+            self.a1 = (-2.0 * cosW) / a0
+            self.a2 = (1.0 - alpha) / a0
+        }
+
+        init(allPassCenterHz: Double, q: Double, sampleRate: Double) {
+            let omega = 2.0 * Double.pi * allPassCenterHz / sampleRate
+            let sinW = sin(omega)
+            let cosW = cos(omega)
+            let alpha = sinW / (2.0 * q)
+            let a0 = 1.0 + alpha
+            self.b0 = (1.0 - alpha) / a0
+            self.b1 = (-2.0 * cosW) / a0
+            self.b2 = (1.0 + alpha) / a0
+            self.a1 = (-2.0 * cosW) / a0
+            self.a2 = (1.0 - alpha) / a0
+        }
+
         mutating func process(_ x: Double) -> Double {
             let y = b0 * x + z1
             z1 = b1 * x - a1 * y + z2
@@ -423,6 +449,390 @@ struct RealAcousticPhysicsClosedLoopTests {
         #expect(
             maxMidHighDeviationDB <= 0.3,
             Comment(rawValue: "Flat room 400 Hz - 4 kHz deviation must be <= 0.3 dB, got \(maxMidHighDeviationDB) dB")
+        )
+    }
+
+    private final class DeconvBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _result: DeconvolutionResult?
+        var result: DeconvolutionResult? {
+            get { lock.withLock { _result } }
+            set { lock.withLock { _result = newValue } }
+        }
+    }
+
+    private struct LowBandTransientMetrics {
+        let tailRatioDB: Double
+        let edcDecay20dBMs: Double
+        let preRingingRatioDB: Double
+    }
+
+    /// Simulates a realistic compact desktop soundbar in a small room:
+    /// (1) 75 Hz 4th-order Butterworth HPF physical roll-off (F3)
+    /// (2) Desktop reflection non-minimum-phase SBIR cancellation dip (~380 Hz -8 dB)
+    /// (3) Strong multi-mode minimum-phase standing waves (e.g., 105 Hz +14 dB, 142 Hz +18 dB)
+    /// (4) 192 kHz -> 48 kHz anti-aliased decimation + realistic room noise floor
+    private static func simulateDesktopSoundbarRoomCapture(
+        playbackSignal192k: [Float],
+        roomModes: [(frequencyHz: Double, gainDB: Double, q: Double)],
+        sbirDipHz: Double = 380.0,
+        sbirDipDB: Double = -8.0,
+        speakerF3Hz: Double = 75.0,
+        playbackSampleRate: Double = 192_000.0,
+        micSampleRate: Double = 48_000.0,
+        noiseFloorRMS: Float = 0.0003,
+        noiseSeed: UInt64 = 0xD357_0B01
+    ) -> CapturedAudioBuffer {
+        // 4th-order Butterworth HPF at speakerF3Hz (75 Hz compact soundbar physical roll-off)
+        var hpf1 = BiquadFilter(highPassCutoffHz: speakerF3Hz, q: 0.5412, sampleRate: playbackSampleRate)
+        var hpf2 = BiquadFilter(highPassCutoffHz: speakerF3Hz, q: 1.3066, sampleRate: playbackSampleRate)
+
+        // Non-minimum-phase desktop SBIR cancellation dip (2nd-order all-pass + peaking notch at 380 Hz)
+        var sbirAllPass = BiquadFilter(allPassCenterHz: sbirDipHz, q: 2.5, sampleRate: playbackSampleRate)
+        var sbirDip = BiquadFilter(
+            coeffs: RealtimeDSPEngine.computePeakingBiquad(
+                frequencyHz: sbirDipHz,
+                gainDB: sbirDipDB,
+                q: 3.2,
+                sampleRate: playbackSampleRate
+            )
+        )
+
+        // Minimum-phase room standing wave modes
+        var modeFilters = roomModes.map { mode in
+            BiquadFilter(
+                coeffs: RealtimeDSPEngine.computePeakingBiquad(
+                    frequencyHz: mode.frequencyHz,
+                    gainDB: mode.gainDB,
+                    q: mode.q,
+                    sampleRate: playbackSampleRate
+                )
+            )
+        }
+
+        // 4th-order Butterworth anti-aliasing LPF at 19 kHz before 4:1 decimation
+        var aa1 = BiquadFilter(lowPassCutoffHz: 19_000.0, q: 0.5412, sampleRate: playbackSampleRate)
+        var aa2 = BiquadFilter(lowPassCutoffHz: 19_000.0, q: 1.3066, sampleRate: playbackSampleRate)
+
+        let decimation = Int((playbackSampleRate / micSampleRate).rounded())
+        var captured: [Float] = []
+        captured.reserveCapacity(playbackSignal192k.count / decimation + 1)
+
+        var noise = DeterministicNoise(seed: noiseSeed)
+        // Attenuate (-20 dB) so +18 dB (8x) room mode never clips 0 dBFS
+        let acousticGain = 0.10
+
+        for idx in 0..<playbackSignal192k.count {
+            var s = Double(playbackSignal192k[idx]) * acousticGain
+            s = hpf1.process(s)
+            s = hpf2.process(s)
+            s = sbirAllPass.process(s)
+            s = sbirDip.process(s)
+            for fIdx in modeFilters.indices {
+                s = modeFilters[fIdx].process(s)
+            }
+            s = aa1.process(s)
+            s = aa2.process(s)
+            if idx % decimation == 0 {
+                let sample = Float(s) + noise.nextGaussian() * noiseFloorRMS
+                captured.append(max(-0.999, min(0.999, sample)))
+            }
+        }
+
+        return CapturedAudioBuffer(
+            samples: captured,
+            sampleRate: micSampleRate,
+            sourceKind: .usbMeasurement,
+            compensationApplied: true
+        )
+    }
+
+    /// Extracts causal 20-300 Hz band-limited impulse response and computes:
+    /// 1. Low-frequency tail energy ratio (+20 ms..+180 ms vs 0..+20 ms direct peak, dB)
+    /// 2. Schroeder backward-integrated EDC T20 decay time (ms to reach -20 dB)
+    /// 3. Pre-ringing energy ratio (-25 ms..-2 ms vs direct peak, dB)
+    private static func computeLowBandTransientMetrics(
+        impulseResponse: [Float],
+        peakIndex: Int,
+        sampleRate: Double
+    ) -> LowBandTransientMetrics {
+        // Causal minimum-phase 4th-order Butterworth bandpass (20-300 Hz)
+        var hpf1 = BiquadFilter(highPassCutoffHz: 20.0, q: 0.5412, sampleRate: sampleRate)
+        var hpf2 = BiquadFilter(highPassCutoffHz: 20.0, q: 1.3066, sampleRate: sampleRate)
+        var lpf1 = BiquadFilter(lowPassCutoffHz: 300.0, q: 0.5412, sampleRate: sampleRate)
+        var lpf2 = BiquadFilter(lowPassCutoffHz: 300.0, q: 1.3066, sampleRate: sampleRate)
+
+        var bandIR = [Double](repeating: 0.0, count: impulseResponse.count)
+        for i in 0..<impulseResponse.count {
+            var x = Double(impulseResponse[i])
+            x = hpf1.process(x)
+            x = hpf2.process(x)
+            x = lpf1.process(x)
+            x = lpf2.process(x)
+            bandIR[i] = x
+        }
+
+        // Anchor to causal broadband impulse arrival (peakIndex) so pre-ringing strictly measures acausal energy before t = 0
+        let p0 = min(max(0, peakIndex), max(0, bandIR.count - 1))
+        let ms = sampleRate / 1_000.0
+        let directStart = p0
+        let directEnd = min(bandIR.count, p0 + Int((20.0 * ms).rounded()))
+        let tailStart = directEnd
+        let tailEnd = min(bandIR.count, p0 + Int((180.0 * ms).rounded()))
+        let preStart = max(0, p0 - Int((25.0 * ms).rounded()))
+        let preEnd = max(0, p0 - Int((1.0 * ms).rounded()))
+
+        var directEnergy = 0.0
+        if directStart < directEnd {
+            for i in directStart..<directEnd { directEnergy += bandIR[i] * bandIR[i] }
+        }
+        var tailEnergy = 0.0
+        if tailStart < tailEnd {
+            for i in tailStart..<tailEnd { tailEnergy += bandIR[i] * bandIR[i] }
+        }
+        var preEnergy = 0.0
+        if preStart < preEnd {
+            for i in preStart..<preEnd { preEnergy += bandIR[i] * bandIR[i] }
+        }
+
+        let tailRatioDB = 10.0 * log10(max(tailEnergy, 1e-24) / max(directEnergy, 1e-24))
+        let preRingingRatioDB = 10.0 * log10(max(preEnergy, 1e-24) / max(directEnergy, 1e-24))
+
+        // Schroeder backward-integrated Energy Decay Curve (EDC) from p0 to p0 + 250 ms
+        let edcEnd = min(bandIR.count - 1, p0 + Int((250.0 * ms).rounded()))
+        let edcCount = max(1, edcEnd - p0 + 1)
+        var edc = [Double](repeating: 0.0, count: edcCount)
+        var running = 0.0
+        for offset in stride(from: edcCount - 1, through: 0, by: -1) {
+            let v = bandIR[p0 + offset]
+            running += v * v
+            edc[offset] = running
+        }
+        let edc0 = max(edc[0], 1e-24)
+        var decay20Ms = Double(edcCount - 1) / ms
+        for offset in 1..<edcCount {
+            let curDB = 10.0 * log10(max(edc[offset] / edc0, 1e-24))
+            if curDB <= -20.0 {
+                let prevDB = 10.0 * log10(max(edc[offset - 1] / edc0, 1e-24))
+                let denom = prevDB - curDB
+                let frac = denom > 1e-9 ? max(0.0, min(1.0, (prevDB - (-20.0)) / denom)) : 0.0
+                decay20Ms = (Double(offset - 1) + frac) / ms
+                break
+            }
+        }
+
+        return LowBandTransientMetrics(
+            tailRatioDB: tailRatioDB,
+            edcDecay20dBMs: decay20Ms,
+            preRingingRatioDB: preRingingRatioDB
+        )
+    }
+
+    @Test("Real desktop soundbar (75 Hz 4th-order F3 + 380 Hz SBIR + 105/142 Hz strong modes + 1-10 kHz handheld comb) passes frequency, decoupling, and time-domain transient/EDC hard gates")
+    func desktopSoundbar75HzRolloffAndTransientDecayClosedLoop() async throws {
+        let playbackSR = 192_000.0
+        let micSR = 48_000.0
+        let centerModes: [(frequencyHz: Double, gainDB: Double, q: Double)] = [
+            (frequencyHz: 105.0, gainDB: 14.0, q: 4.5),
+            (frequencyHz: 142.0, gainDB: 18.0, q: 5.0),
+        ]
+
+        let sweep192k = SweepGenerator.generateCalibrationSweep(
+            config: SweepConfiguration(sampleRate: playbackSR)
+        ).fullSignal
+        let stimulus48k = SweepGenerator.generateCalibrationSweep(
+            config: SweepConfiguration(sampleRate: micSR)
+        )
+
+        let analyzer = DefaultCalibrationAcousticAnalyzer()
+        let dsp = try RealtimeDSPEngine(sampleRate: playbackSR)
+
+        // 3-point A-state physical capture (192 kHz -> 48 kHz)
+        let captureCenterA = Self.simulateDesktopSoundbarRoomCapture(
+            playbackSignal192k: sweep192k,
+            roomModes: centerModes,
+            playbackSampleRate: playbackSR,
+            micSampleRate: micSR,
+            noiseSeed: 0xA101
+        )
+        let captureLeftA = Self.simulateDesktopSoundbarRoomCapture(
+            playbackSignal192k: sweep192k,
+            roomModes: [
+                (frequencyHz: 105.0, gainDB: 13.6, q: 4.5),
+                (frequencyHz: 142.0, gainDB: 17.6, q: 5.0),
+            ],
+            playbackSampleRate: playbackSR,
+            micSampleRate: micSR,
+            noiseSeed: 0xA202
+        )
+        let captureRightA = Self.simulateDesktopSoundbarRoomCapture(
+            playbackSignal192k: sweep192k,
+            roomModes: [
+                (frequencyHz: 105.0, gainDB: 14.3, q: 4.5),
+                (frequencyHz: 142.0, gainDB: 18.2, q: 5.0),
+            ],
+            playbackSampleRate: playbackSR,
+            micSampleRate: micSR,
+            noiseSeed: 0xA303
+        )
+
+        // Real deconvolution for A-state (preserve raw impulseResponse for time-domain EDC gate)
+        let deconvCenterA = Deconvolver.deconvolve(
+            recording: captureCenterA.samples,
+            recordingSampleRate: micSR,
+            stimulus: stimulus48k
+        )
+        let measCenterA = analyzer.analyzeSweepCapture(captureCenterA, position: .center)
+        let measLeftA = analyzer.analyzeSweepCapture(captureLeftA, position: .left)
+        let measRightA = analyzer.analyzeSweepCapture(captureRightA, position: .right)
+
+        let avgCurve = analyzer.computePowerAverageCurve(from: [measCenterA, measLeftA, measRightA])
+        let lfCutoffHz = PEQSolver.detectLowFrequencyCutoffHz(from: avgCurve)
+        #expect(
+            lfCutoffHz >= 60.0 && lfCutoffHz <= 90.0,
+            Comment(rawValue: "Desktop soundbar 75 Hz F3 must be detected in 60-90 Hz, got \(lfCutoffHz) Hz")
+        )
+
+        let targetCurve = analyzer.computeTargetCurve(from: avgCurve)
+        let solvedPresets = analyzer.solveInitialPresets(averagedCurve: avgCurve, targetCurve: targetCurve)
+        let initialStandard = try #require(solvedPresets[.standard])
+        #expect(!initialStandard.sections.isEmpty)
+
+        // Closed-loop B-state verification through real CRealtimeDSP + injected +-8 dB 1-10 kHz handheld mic comb filtering
+        let lastDeconvBBox = DeconvBox()
+        let outcome = try await ClosedLoopRefiner.verifyAndRefine(
+            H_A_center: measCenterA.curve,
+            H_A_avg: avgCurve,
+            targetCurve: targetCurve,
+            initialPreset: initialStandard,
+            intensity: .standard,
+            sampleRate: playbackSR,
+            maxRounds: 2
+        ) { verificationPreset in
+            #expect(verificationPreset.makeupGainDB == 0.0)
+            #expect(dsp.applyPreset(verificationPreset, sampleRate: playbackSR))
+
+            let filteredSweep192k = Self.processThroughCRealtimeDSP(
+                signal: sweep192k,
+                dsp: dsp,
+                calibratedB: true,
+                loudnessAlign: false
+            )
+            let captureCenterB = Self.simulateDesktopSoundbarRoomCapture(
+                playbackSignal192k: filteredSweep192k,
+                roomModes: centerModes,
+                playbackSampleRate: playbackSR,
+                micSampleRate: micSR,
+                noiseSeed: 0xB404
+            )
+            let deconvB = Deconvolver.deconvolve(
+                recording: captureCenterB.samples,
+                recordingSampleRate: micSR,
+                stimulus: stimulus48k
+            )
+            lastDeconvBBox.result = deconvB
+
+            // Inject realistic +-8 dB 1-10 kHz handheld phone displacement comb-filtering artifact
+            let perturbedMags = zip(deconvB.curve.frequenciesHz, deconvB.curve.magnitudesDB).map { f, db -> Double in
+                guard f >= 1_000.0 && f <= 10_000.0 else { return db }
+                let combRipple = 8.0 * sin(2.0 * Double.pi * f / 1_200.0)
+                return db + combRipple
+            }
+            return FrequencyResponseCurve(
+                frequenciesHz: deconvB.curve.frequenciesHz,
+                magnitudesDB: perturbedMags,
+                sampleRate: deconvB.curve.sampleRate
+            )
+        }
+
+        let deconvCenterB = try #require(lastDeconvBBox.result)
+
+        // FREQUENCY-DOMAIN & DECOUPLING HARD GATES
+        #expect(outcome.report.verified, "Desktop soundbar closed-loop verification must pass")
+        #expect(!outcome.report.flatRoomBypass, "Resonant room must not trigger flat-room bypass")
+
+        // 1. Strong modes (105 Hz +14 dB, 142 Hz +18 dB) effectively reduced
+        #expect(
+            outcome.report.peakExcessAfterDB < outcome.report.peakExcessBeforeDB - 5.0,
+            Comment(rawValue: "Peak excess must drop > 5 dB (before=\(outcome.report.peakExcessBeforeDB), after=\(outcome.report.peakExcessAfterDB))")
+        )
+
+        // 2. No over-cutting below Harman target curve (max over-cut <= 1.5 dB across active [lfCutoffHz, 300 Hz])
+        let activeLowGrid = Deconvolver.canonicalFrequencyGrid(count: 128, minHz: max(25.0, lfCutoffHz), maxHz: 300.0)
+        var maxOverCutDB = 0.0
+        for f in activeLowGrid {
+            let aDB = avgCurve.magnitudeDB(at: f) ?? 0.0
+            let bDB = outcome.report.H_B_est.magnitudeDB(at: f) ?? 0.0
+            let tDB = targetCurve.magnitudeDB(at: f) ?? 0.0
+            let preExistingDip = max(0.0, tDB - aDB)
+            let afterDip = max(0.0, tDB - bDB)
+            let overCut = max(0.0, afterDip - preExistingDip)
+            maxOverCutDB = max(maxOverCutDB, overCut)
+        }
+        #expect(
+            maxOverCutDB <= 1.5,
+            Comment(rawValue: "Standard preset must not over-cut below Harman target by > 1.5 dB, got \(maxOverCutDB) dB")
+        )
+
+        // 3. 450 Hz+ strictly decoupled: midHighDeltaDB <= 0.5 dB even with +-8 dB handheld comb filtering in 1-10 kHz
+        #expect(
+            outcome.report.midHighDeltaDB <= 0.5,
+            Comment(rawValue: "Decoupled 400 Hz - 4 kHz midHighDeltaDB must be <= 0.5 dB despite +-8 dB comb ripple, got \(outcome.report.midHighDeltaDB) dB")
+        )
+
+        // 4. Effective low-frequency stdDev significantly improved
+        #expect(
+            outcome.report.stdDevAfterDB < outcome.report.stdDevBeforeDB * 0.75,
+            Comment(rawValue: "Effective low-band stdDev must improve significantly (before=\(outcome.report.stdDevBeforeDB), after=\(outcome.report.stdDevAfterDB))")
+        )
+
+        // TIME-DOMAIN TRANSIENT & SCHROEDER EDC HARD GATES
+        let transientBefore = Self.computeLowBandTransientMetrics(
+            impulseResponse: deconvCenterA.impulseResponse,
+            peakIndex: deconvCenterA.peakIndex,
+            sampleRate: micSR
+        )
+        let transientAfter = Self.computeLowBandTransientMetrics(
+            impulseResponse: deconvCenterB.impulseResponse,
+            peakIndex: deconvCenterB.peakIndex,
+            sampleRate: micSR
+        )
+
+        print(
+            String(
+                format: "[DesktopSoundbarPhysics] lfCutoff=%.1fHz stdDev=%.2f->%.2fdB peakExcess=%.2f->%.2fdB maxOverCut=%.2fdB midHighDelta=%.3fdB | tailRatio=%.2f->%.2fdB EDC_T20=%.1f->%.1fms preRing=%.2f->%.2fdB",
+                lfCutoffHz,
+                outcome.report.stdDevBeforeDB,
+                outcome.report.stdDevAfterDB,
+                outcome.report.peakExcessBeforeDB,
+                outcome.report.peakExcessAfterDB,
+                maxOverCutDB,
+                outcome.report.midHighDeltaDB,
+                transientBefore.tailRatioDB,
+                transientAfter.tailRatioDB,
+                transientBefore.edcDecay20dBMs,
+                transientAfter.edcDecay20dBMs,
+                transientBefore.preRingingRatioDB,
+                transientAfter.preRingingRatioDB
+            )
+        )
+
+        // 5. Low-frequency tail energy ratio (+20 ms..+180 ms vs 0..+20 ms) drops by >= 2.0 dB
+        #expect(
+            transientAfter.tailRatioDB <= transientBefore.tailRatioDB - 2.0,
+            Comment(rawValue: "Low-frequency tail energy ratio must drop >= 2.0 dB (before=\(transientBefore.tailRatioDB) dB, after=\(transientAfter.tailRatioDB) dB)")
+        )
+
+        // 6. Schroeder backward-integrated EDC T20 decay time strictly shortens after calibration
+        #expect(
+            transientAfter.edcDecay20dBMs < transientBefore.edcDecay20dBMs,
+            Comment(rawValue: "Schroeder EDC T20 must shorten after calibration (before=\(transientBefore.edcDecay20dBMs) ms, after=\(transientAfter.edcDecay20dBMs) ms)")
+        )
+
+        // 7. Minimum-phase EQ introduces no abnormal acausal pre-ringing (strictly <= -25 dB below direct peak)
+        #expect(
+            transientAfter.preRingingRatioDB <= -25.0,
+            Comment(rawValue: "Pre-ringing must remain strictly controlled <= -25 dB (before=\(transientBefore.preRingingRatioDB) dB, after=\(transientAfter.preRingingRatioDB) dB)")
         )
     }
 }

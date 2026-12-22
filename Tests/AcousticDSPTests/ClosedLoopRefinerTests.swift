@@ -161,8 +161,8 @@ struct ClosedLoopRefinerTests {
     @Test("Damped residual refinement converges under-cut response in round 2")
     func dampedResidualRefinementConvergesInRoundTwo() async throws {
         let grid = Deconvolver.canonicalFrequencyGrid()
-        // Strong +9 dB peak at 70 Hz
-        let magsA = grid.map { f in 9.0 * exp(-pow(log2(f / 70.0) / 0.14, 2.0)) }
+        // Strong +11 dB peak at 70 Hz (relative to Harman +3.75 dB target -> +7.25 dB excess)
+        let magsA = grid.map { f in 11.0 * exp(-pow(log2(f / 70.0) / 0.22, 2.0)) }
         let curveA = FrequencyResponseCurve(frequenciesHz: grid, magnitudesDB: magsA)
         let target = PEQSolver.buildTargetCurve(from: curveA)
         // Intentionally under-cut initial preset (-4.0 dB instead of ~ -7.5 dB)
@@ -267,6 +267,44 @@ struct ClosedLoopRefinerTests {
                 let bEstVal = outcome.report.H_B_est.magnitudeDB(at: fUpperBass) ?? 0.0
                 #expect(abs(bEstVal - (aVal + eqVal)) < 0.35)
             }
+        }
+    }
+
+
+    @Test("projectToSpatialAverage uses 100% physical delta <= 300 Hz, cosine blend 300-450 Hz, and 100% DSP response >= 450 Hz")
+    func projectToSpatialAverageCosineBlendAndHighBandDecoupling() {
+        let grid = Deconvolver.canonicalFrequencyGrid()
+        let sections = [BiquadSection(frequencyHz: 110.0, gainDB: -7.0, q: 4.0)]
+        let haAvg = FrequencyResponseCurve(frequenciesHz: grid, magnitudesDB: grid.map { _ in -20.0 })
+        let haCenter = FrequencyResponseCurve(frequenciesHz: grid, magnitudesDB: grid.map { _ in -20.0 })
+        // B-state has real -7 dB cut at 110 Hz plus +-9 dB comb-filtering artifact across 350 Hz - 10 kHz
+        let hbCenter = FrequencyResponseCurve(
+            frequenciesHz: grid,
+            magnitudesDB: grid.map { f in
+                let dsp = PEQSolver.combinedMagnitudeDB(of: sections, at: f)
+                let artifact = f >= 350.0 ? 9.0 * sin(2.0 * Double.pi * f / 900.0) : 0.0
+                return -20.0 + dsp + artifact
+            }
+        )
+
+        let projected = ClosedLoopRefiner.projectToSpatialAverage(
+            H_A_avg: haAvg,
+            H_A_center: haCenter,
+            H_B_center: hbCenter,
+            midbandOffsetDB: 0.0,
+            appliedSections: sections,
+            sampleRate: 48_000.0
+        )
+
+        // <= 300 Hz preserves exact physical differential
+        let cut110 = (projected.magnitudeDB(at: 110.0) ?? 0.0) - (-20.0)
+        #expect(abs(cut110 - (-7.0)) < 0.25)
+
+        // >= 450 Hz strictly follows DSP combinedMagnitudeDB (zero +-9 dB handheld artifact)
+        for fHigh in [500.0, 1_000.0, 2_500.0, 6_000.0] {
+            let delta = (projected.magnitudeDB(at: fHigh) ?? 0.0) - (-20.0)
+            let expectedDSP = PEQSolver.combinedMagnitudeDB(of: sections, at: fHigh)
+            #expect(abs(delta - expectedDSP) < 0.05)
         }
     }
 

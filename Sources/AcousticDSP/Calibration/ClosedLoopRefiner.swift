@@ -43,7 +43,9 @@ public enum ClosedLoopRefiner {
         measureBStateCenter: @Sendable (FilterPreset) async throws -> FrequencyResponseCurve
     ) async throws -> ClosedLoopRefinementOutcome {
         let clampedMaxRounds = max(1, min(2, maxRounds))
-        let evalGrid = Deconvolver.canonicalFrequencyGrid(count: 128, minHz: 25.0, maxHz: 300.0)
+        let lfCutoffHz = PEQSolver.detectLowFrequencyCutoffHz(from: H_A_avg)
+        let effectiveMinHz = min(PEQSolver.maxFilterHz - 5.0, max(PEQSolver.minFilterHz, lfCutoffHz))
+        let evalGrid = Deconvolver.canonicalFrequencyGrid(count: 128, minHz: effectiveMinHz, maxHz: 300.0)
 
         let primary = findPrimaryPeak(
             sections: initialPreset.sections,
@@ -88,7 +90,9 @@ public enum ClosedLoopRefiner {
                 H_A_avg: H_A_avg,
                 H_A_center: H_A_center,
                 H_B_center: latestHBCenter,
-                midbandOffsetDB: midbandOffsetDB
+                midbandOffsetDB: midbandOffsetDB,
+                appliedSections: currentPreset.sections,
+                sampleRate: sampleRate
             )
             let finalPreset = LoudnessMatcher.auditionPreset(from: currentPreset, sampleRate: sampleRate)
             let report = buildReport(
@@ -118,7 +122,9 @@ public enum ClosedLoopRefiner {
                 H_A_avg: H_A_avg,
                 H_A_center: H_A_center,
                 H_B_center: latestHBCenter,
-                midbandOffsetDB: midbandOffsetDB
+                midbandOffsetDB: midbandOffsetDB,
+                appliedSections: currentPreset.sections,
+                sampleRate: sampleRate
             )
             let report = buildReport(
                 H_A_center: H_A_center,
@@ -142,7 +148,9 @@ public enum ClosedLoopRefiner {
             H_A_avg: H_A_avg,
             H_A_center: H_A_center,
             H_B_center: latestHBCenter,
-            midbandOffsetDB: midbandOffsetDB
+            midbandOffsetDB: midbandOffsetDB,
+            appliedSections: currentPreset.sections,
+            sampleRate: sampleRate
         )
         var completedRounds = 1
 
@@ -192,7 +200,9 @@ public enum ClosedLoopRefiner {
                 H_A_avg: H_A_avg,
                 H_A_center: H_A_center,
                 H_B_center: latestHBCenter,
-                midbandOffsetDB: midbandOffsetDB
+                midbandOffsetDB: midbandOffsetDB,
+                appliedSections: currentPreset.sections,
+                sampleRate: sampleRate
             )
             completedRounds += 1
         }
@@ -253,17 +263,23 @@ public enum ClosedLoopRefiner {
         "B 态复测中频电平异常偏移（\(String(format: "%+.1f", offsetDB)) dB），请保持麦克风位置和音箱音量稳定后重新测量"
     }
 
-    /// H_B_est(f) = H_A_avg(f) + ((H_B_center(f) - midbandOffsetDB) - H_A_center(f))
-    /// Guards against deep-null noise-floor subtraction artifacts (e.g., -144 dB vs -26 dB -> +118 dB).
+    /// Projects closed-loop B-state measurement onto the spatial average H_A_avg with strict 400 Hz+ decoupling:
+    /// - `f <= 300 Hz`: 100% real physical closed-loop differential `(H_B_center - midbandOffsetDB) - H_A_center`
+    /// - `300 Hz < f < 450 Hz`: cosine-blended transition between physical differential and true DSP response
+    /// - `f >= 450 Hz`: 100% exact cascaded filter response `PEQSolver.combinedMagnitudeDB(of: appliedSections, at: f)`,
+    ///   eliminating 1-10 kHz handheld mic displacement comb-filtering artifacts while preserving DSP transparency metrics.
     public static func projectToSpatialAverage(
         H_A_avg: FrequencyResponseCurve,
         H_A_center: FrequencyResponseCurve,
         H_B_center: FrequencyResponseCurve,
-        midbandOffsetDB: Double = 0.0
+        midbandOffsetDB: Double = 0.0,
+        appliedSections: [BiquadSection] = [],
+        sampleRate: Double = 48_000.0
     ) -> FrequencyResponseCurve {
         let freqs = H_A_avg.frequenciesHz
         let refDB = midbandReferenceDB(of: H_A_center) ?? midbandReferenceDB(of: H_A_avg) ?? 0.0
         let deepNullFloorDB = refDB - 45.0
+        let sr = (sampleRate > 0 && sampleRate.isFinite) ? sampleRate : H_A_avg.sampleRate
 
         var mags = [Double](repeating: 0.0, count: freqs.count)
         for i in 0..<freqs.count {
@@ -273,16 +289,23 @@ public enum ClosedLoopRefiner {
             let bCenter = H_B_center.magnitudeDB(at: f) ?? aCenter
             let alignedBCenter = bCenter - midbandOffsetDB
 
-            let delta: Double
+            let physDelta: Double
             if !aCenter.isFinite || !alignedBCenter.isFinite || aCenter < deepNullFloorDB || alignedBCenter < deepNullFloorDB {
-                delta = 0.0
+                physDelta = 0.0
             } else {
-                let rawDelta = alignedBCenter - aCenter
-                if f > 400.0 && abs(rawDelta) > 12.0 {
-                    delta = max(-6.0, min(6.0, rawDelta))
-                } else {
-                    delta = max(-24.0, min(18.0, rawDelta))
-                }
+                physDelta = max(-24.0, min(18.0, alignedBCenter - aCenter))
+            }
+
+            let delta: Double
+            if f <= 300.0 {
+                delta = physDelta
+            } else if f >= 450.0 {
+                delta = PEQSolver.combinedMagnitudeDB(of: appliedSections, at: f, sampleRate: sr)
+            } else {
+                let t = (f - 300.0) / 150.0
+                let wDSP = 0.5 * (1.0 - cos(.pi * t))
+                let dspDelta = PEQSolver.combinedMagnitudeDB(of: appliedSections, at: f, sampleRate: sr)
+                delta = (1.0 - wDSP) * physDelta + wDSP * dspDelta
             }
             mags[i] = aAvg + delta
         }
@@ -306,7 +329,7 @@ public enum ClosedLoopRefiner {
         return allVals[allVals.count / 2]
     }
 
-    /// Single damped residual update step (alpha = 0.65), enforcing minQ >= 2.5 and combined cut cap.
+    /// Single damped residual update step (alpha = 0.65), enforcing minQ >= 2.0, combined cut cap, and 400 Hz+ isolation.
     public static func refineSectionsOnce(
         sections: [BiquadSection],
         H_B_est: FrequencyResponseCurve,
@@ -324,7 +347,7 @@ public enum ClosedLoopRefiner {
             if residual > 1.0 {
                 // Under-cut: deepen attenuation with damping
                 newGain = max(stageMinGain, s.gainDB - dampingAlpha * residual)
-            } else if residual < -1.5 {
+            } else if residual < -1.0 {
                 // Over-cut: pull back toward 0 dB with damping
                 newGain = min(0.0, s.gainDB - dampingAlpha * residual)
             }
@@ -353,6 +376,21 @@ public enum ClosedLoopRefiner {
             }
         }
         PEQSolver.enforceCombinedCutCap(sections: &updated, intensity: intensity, sampleRate: sampleRate)
+        let reconstructedA = FrequencyResponseCurve(
+            frequenciesHz: H_B_est.frequenciesHz,
+            magnitudesDB: zip(H_B_est.frequenciesHz, H_B_est.magnitudesDB).map { f, bDB in
+                bDB - PEQSolver.combinedMagnitudeDB(of: sections, at: f, sampleRate: sampleRate)
+            },
+            sampleRate: H_B_est.sampleRate
+        )
+        PEQSolver.enforceOverCutGuard(
+            sections: &updated,
+            response: reconstructedA,
+            target: targetCurve,
+            evalGrid: evalGrid,
+            intensity: intensity,
+            sampleRate: sampleRate
+        )
         PEQSolver.enforceHighBandIsolation(sections: &updated, intensity: intensity, sampleRate: sampleRate)
         PEQSolver.enforceCombinedCutCap(sections: &updated, intensity: intensity, sampleRate: sampleRate)
         return updated
@@ -433,8 +471,10 @@ public enum ClosedLoopRefiner {
         verified: Bool,
         failureReason: String?
     ) -> ClosedLoopVerificationReport {
-        let lowGrid = Deconvolver.canonicalFrequencyGrid(count: 128, minHz: 25.0, maxHz: 300.0)
-        let midHighGrid = Deconvolver.canonicalFrequencyGrid(count: 64, minHz: 300.0, maxHz: 4_000.0)
+        let lfCutoffHz = PEQSolver.detectLowFrequencyCutoffHz(from: H_A_avg)
+        let effectiveLowMinHz = min(295.0, max(25.0, lfCutoffHz))
+        let lowGrid = Deconvolver.canonicalFrequencyGrid(count: 128, minHz: effectiveLowMinHz, maxHz: 300.0)
+        let midHighGrid = Deconvolver.canonicalFrequencyGrid(count: 64, minHz: 400.0, maxHz: 4_000.0)
 
         let beforeRes = lowGrid.map { (H_A_avg.magnitudeDB(at: $0) ?? 0.0) - (targetCurve.magnitudeDB(at: $0) ?? 0.0) }
         let afterRes = lowGrid.map { (H_B_est.magnitudeDB(at: $0) ?? 0.0) - (targetCurve.magnitudeDB(at: $0) ?? 0.0) }
