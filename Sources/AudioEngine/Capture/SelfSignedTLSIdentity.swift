@@ -224,16 +224,42 @@ public struct SelfSignedTLSIdentity: @unchecked Sendable {
             .appendingPathComponent("tls", isDirectory: true)
     }
 
+    /// Serializes Security.framework `SecPKCS12Import` calls within the process.
+    /// On macOS, concurrent `SecPKCS12Import` invocations race on legacy CSSM/Keychain
+    /// state and fail with `errSecInternalComponent` (`-26276`).
+    private static let pkcs12ImportLock = NSLock()
+
     private static func importIdentity(fromPKCS12 data: Data, passphrase: String) throws -> SecIdentity {
+        pkcs12ImportLock.lock()
+        defer { pkcs12ImportLock.unlock() }
+
         let options: [String: Any] = [
             kSecImportExportPassphrase as String: passphrase,
         ]
-        var rawItems: CFArray?
-        let status = SecPKCS12Import(data as CFData, options as CFDictionary, &rawItems)
-        guard status == errSecSuccess else {
+        let maxAttempts = 5
+        var lastStatus: OSStatus = errSecSuccess
+        var importedItems: CFArray?
+
+        for attempt in 1...maxAttempts {
+            var rawItems: CFArray?
+            let status = SecPKCS12Import(data as CFData, options as CFDictionary, &rawItems)
+            if status == errSecSuccess {
+                importedItems = rawItems
+                lastStatus = errSecSuccess
+                break
+            }
+            lastStatus = status
+            if status == errSecInternalComponent && attempt < maxAttempts {
+                Thread.sleep(forTimeInterval: 0.05 * Double(attempt))
+                continue
+            }
             throw SelfSignedTLSError.pkcs12ImportFailed(status)
         }
-        guard let items = rawItems as? [[String: Any]],
+
+        guard lastStatus == errSecSuccess else {
+            throw SelfSignedTLSError.pkcs12ImportFailed(lastStatus)
+        }
+        guard let items = importedItems as? [[String: Any]],
               let first = items.first,
               let identityAny = first[kSecImportItemIdentity as String]
         else {

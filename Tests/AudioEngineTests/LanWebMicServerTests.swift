@@ -75,6 +75,32 @@ struct LanWebMicServerTests {
         #expect(first.certificateDER == second.certificateDER)
     }
 
+    @Test("SelfSignedTLSIdentity handles concurrent PKCS#12 imports without Keychain -26276")
+    func selfSignedTLSIdentityConcurrentImportsSucceed() async throws {
+        let baseDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("a3-tls-concurrent-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: baseDir) }
+
+        try await withThrowingTaskGroup(of: Data.self) { group in
+            for idx in 0..<4 {
+                let subDir = baseDir.appendingPathComponent("worker-\(idx)", isDirectory: true)
+                group.addTask {
+                    let identity = try SelfSignedTLSIdentity.loadOrGenerate(
+                        hostIP: "127.0.0.1",
+                        storageDirectory: subDir
+                    )
+                    return identity.certificateDER
+                }
+            }
+            var count = 0
+            for try await der in group {
+                #expect(!der.isEmpty)
+                count += 1
+            }
+            #expect(count == 4)
+        }
+    }
+
     @Test("LanWebMicPage renders mobile-friendly companion HTML with raw PCM constraints")
     func lanWebMicPageContainsMobileCaptureEssentials() {
         let html = LanWebMicPage.renderHTML(token: "abc123token")

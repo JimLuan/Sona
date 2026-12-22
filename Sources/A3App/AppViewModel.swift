@@ -398,6 +398,14 @@ public final class AppViewModel: ObservableObject {
         }
         if case .wizard = appState { return }
         if case .silentTapRecovery = appState { return }
+        if !isCalibratedB {
+            // User explicitly bypassed to original sound (e.g. "恢复原声" / A-mode):
+            // never auto-restart ProcessTap on CoreAudio device-change callbacks
+            // (including callbacks fired when stop() tears down the AggregateDevice).
+            dspController?.setABMode(calibratedB: false)
+            appState = .bypassedOriginal
+            return
+        }
 
         if let preset = profile.presets[selectedIntensity] {
             let sr = currentOutputDevice?.sampleRate ?? profile.deviceBinding.sampleRate
@@ -1200,7 +1208,7 @@ public final class AppViewModel: ObservableObject {
         stopReferenceTrackIfNeeded()
         isCalibratedB = false
         dspController?.setABMode(calibratedB: false)
-        await tapController?.stop()
         if activeProfile != nil { appState = .bypassedOriginal }
+        await tapController?.stop()
     }
 }

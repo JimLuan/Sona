@@ -385,4 +385,54 @@ struct AppViewModelStateMachineTests {
         #expect(store?.userDefaultsSuiteName != AudioEngineConstants.bundleIdentifier)
         #expect(store?.userDefaultsSuiteName.contains("isolated") == true)
     }
+
+    @Test("Device-change callback during bypassedOriginal never auto-restarts ProcessTap")
+    @MainActor
+    func deviceChangeCallbackDuringBypassedOriginalDoesNotRestartTap() async {
+        let probe = StubPermissionProbe(
+            micState: .granted,
+            audioResult: AudioCaptureProbeResult(state: .granted)
+        )
+        let dsp = SpyDSP()
+        let tap = SpyTap()
+        let store = InMemoryProfileStore()
+        store.savedProfile = A3SampleAcousticFixtures.makeSampleProfile()
+
+        let vm = AppViewModel(
+            dspController: dsp,
+            tapController: tap,
+            deviceMonitor: StubDeviceMonitor(),
+            profileStore: store,
+            permissionProbe: probe,
+            launchConfig: SnapshotLaunchConfig(state: nil, appearance: nil)
+        )
+
+        await vm.bootstrap()
+        #expect(vm.appState == .activeABPreview(isCalibratedB: true, intensity: .standard))
+        #expect(await tap.isRunning == true)
+        let startsAfterBootstrap = await tap.startCount
+
+        // Click "恢复原声" -> enters .bypassedOriginal and stops Tap
+        await vm.restoreOriginalSound()
+        #expect(vm.appState == .bypassedOriginal)
+        #expect(vm.isCalibratedB == false)
+        #expect(await tap.isRunning == false)
+
+        // Simulate CoreAudio firing default-output-device change callback when
+        // AggregateDevice / ProcessTap is destroyed during stop().
+        await vm.handleOutputDeviceChanged(A3SampleAcousticFixtures.sampleSpeaker)
+        await vm.reconcileActiveDeviceAndProfile()
+
+        #expect(vm.appState == .bypassedOriginal)
+        #expect(vm.isCalibratedB == false)
+        #expect(await tap.isRunning == false)
+        #expect(await tap.startCount == startsAfterBootstrap)
+
+        // Re-enabling calibrated B must still cleanly restart Tap
+        await vm.setABModeAsync(calibratedB: true)
+        #expect(vm.appState == .activeABPreview(isCalibratedB: true, intensity: .standard))
+        #expect(vm.isCalibratedB == true)
+        #expect(await tap.isRunning == true)
+        #expect(await tap.startCount == startsAfterBootstrap + 1)
+    }
 }
