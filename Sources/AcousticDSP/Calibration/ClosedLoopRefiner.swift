@@ -402,9 +402,13 @@ public enum ClosedLoopRefiner {
             var bestFreq: Double?
             var bestResidual = 2.5
             for f in evalGrid {
-                let isCovered = updated.contains { sec in
+                let nearbyPeakings = updated.filter { sec in
                     sec.type == .peaking && abs(log2(f / sec.frequencyHz)) < (1.0 / 6.0)
                 }
+                // Covered if >= 2 stacked peaking filters already exist here, or any nearby peaking
+                // filter still has headroom before hitting the single-stage cut cap.
+                let isCovered = nearbyPeakings.count >= 2
+                    || nearbyPeakings.contains { $0.gainDB > peakingMinGain + 0.5 }
                 if isCovered { continue }
                 let r = (H_B_est.magnitudeDB(at: f) ?? 0.0) - (targetCurve.magnitudeDB(at: f) ?? 0.0)
                 if r > bestResidual {

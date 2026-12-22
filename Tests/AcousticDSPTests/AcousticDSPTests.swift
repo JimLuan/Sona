@@ -238,9 +238,9 @@ struct AcousticDSPTests {
         }
     }
 
-    @Test("PEQSolver enforces Harman target curve, F3 rolloff adaptation, minQ >= 2.0, 3.0x over-cut penalty, and -12/-22/-26 dB combined cut caps")
+    @Test("PEQSolver enforces Harman target curve, F3 rolloff adaptation, minQ >= 1.2, 3.0x over-cut penalty, and -14/-24/-28 dB combined cut caps")
     func peqSolverCombinedCutCapAndMinQ() {
-        #expect(PEQSolver.minQ == 2.0)
+        #expect(PEQSolver.minQ == 1.2)
         #expect(PEQSolver.overCutPenaltyWeight == 3.0)
         #expect(abs(PEQSolver.harmanTargetOffsetDB(at: 100.0) - 3.5) < 1e-6)
         #expect(abs(PEQSolver.harmanTargetOffsetDB(at: 300.0) - 0.5) < 1e-6)
@@ -264,9 +264,9 @@ struct AcousticDSPTests {
         let denseLowGrid = Deconvolver.canonicalFrequencyGrid(count: 256, minHz: 25.0, maxHz: 300.0)
 
         let expectedCaps: [CalibrationIntensity: Double] = [
-            .gentle: -12.0,
-            .standard: -22.0,
-            .strong: -26.0,
+            .gentle: -14.0,
+            .standard: -24.0,
+            .strong: -28.0,
         ]
 
         for tier in CalibrationIntensity.allCases {
@@ -280,7 +280,7 @@ struct AcousticDSPTests {
                     #expect(s.q >= PEQSolver.lowShelfMinQ - 1e-6 && s.q <= PEQSolver.lowShelfMaxQ + 1e-6)
                     #expect(s.gainDB <= 0.0 && s.gainDB >= tier.maxLowShelfCutDB - 1e-6)
                 } else {
-                    #expect(s.q >= 2.0 - 1e-6)
+                    #expect(s.q >= PEQSolver.minQ - 1e-6)
                     #expect(s.gainDB <= 0.0 && s.gainDB >= tier.maxCutDB - 1e-6)
                 }
             }
@@ -295,11 +295,11 @@ struct AcousticDSPTests {
                 #expect(shift <= 0.51)
             }
 
-            // Also verify ClosedLoopRefiner.refineSectionsOnce obeys minQ >= 2.0 and combined cut cap
+            // Also verify ClosedLoopRefiner.refineSectionsOnce obeys minQ >= 1.2 and combined cut cap
             let aggressiveLowQ = [
-                BiquadSection(frequencyHz: 88.9, gainDB: -9.0, q: 1.2),
-                BiquadSection(frequencyHz: 112.0, gainDB: -9.0, q: 1.3),
-                BiquadSection(frequencyHz: 135.0, gainDB: -8.0, q: 1.5),
+                BiquadSection(frequencyHz: 88.9, gainDB: -9.0, q: 0.7),
+                BiquadSection(frequencyHz: 112.0, gainDB: -9.0, q: 0.8),
+                BiquadSection(frequencyHz: 135.0, gainDB: -8.0, q: 0.9),
             ]
             let refined = ClosedLoopRefiner.refineSectionsOnce(
                 sections: aggressiveLowQ,
@@ -310,7 +310,7 @@ struct AcousticDSPTests {
                 sampleRate: 48_000.0
             )
             for s in refined {
-                #expect(s.q >= 2.0 - 1e-6)
+                #expect(s.q >= PEQSolver.minQ - 1e-6)
                 #expect(s.gainDB <= 0.0)
             }
             let minRefinedCombined = denseLowGrid
@@ -532,5 +532,112 @@ struct AcousticDSPTests {
         #expect(decoded.verifiedIntensity == .standard)
         #expect(decoded.selectedIntensity == .gentle)
         #expect(decoded.deviceBinding.deviceUID == "a3-uid")
+    }
+
+    @Test("Wave 11 extreme wall-mounted desk prototype (95 Hz +23 dB, 133 Hz +27 dB, 200 Hz valley) achieves layered peak taming across all 3 tiers")
+    func wave11ExtremeWallMountedDeskLayeredPeakTaming() {
+        let grid = Deconvolver.canonicalFrequencyGrid()
+        // Prototype modeled after real wall-mounted desktop measurement:
+        // - 95 Hz room mode +23 dB
+        // - 133 Hz primary room mode +27 dB (~+24.3 dB above Harman target)
+        // - 190-220 Hz natural boundary cancellation dip (~0 dB)
+        // - 500-2000 Hz clean midband reference (~0 dB)
+        let mags = grid.map { f -> Double in
+            let subRolloff = f < 58.0 ? -24.0 * pow(log2(58.0 / max(f, 20.0)), 1.7) : 0.0
+            let boundaryMound = 11.5 * exp(-pow(log2(f / 112.0) / 0.42, 2.0))
+            let mode95 = 14.6 * exp(-pow(log2(f / 95.0) / 0.17, 2.0))
+            let mode133 = 18.8 * exp(-pow(log2(f / 133.0) / 0.17, 2.0))
+            // Natural desk/wall cancellation valley at 195-220 Hz bringing response to ~0 dB
+            let valley200 = -0.6 * exp(-pow(log2(f / 205.0) / 0.18, 2.0))
+            return subRolloff + boundaryMound + mode95 + mode133 + valley200
+        }
+        let wallCurve = FrequencyResponseCurve(frequenciesHz: grid, magnitudesDB: mags, sampleRate: 48_000.0)
+
+        // Confirm prototype matches real measured extreme landmarks
+        let raw95 = wallCurve.magnitudeDB(at: 95.0) ?? 0.0
+        let raw133 = wallCurve.magnitudeDB(at: 133.0) ?? 0.0
+        let raw200 = wallCurve.magnitudeDB(at: 200.0) ?? 0.0
+        #expect(raw95 >= 22.0 && raw95 <= 24.5)
+        #expect(raw133 >= 26.0 && raw133 <= 28.5)
+        #expect(abs(raw200) <= 2.5)
+
+        let solved = PEQSolver.solveAllPresets(response: wallCurve, sampleRate: 48_000.0)
+        let target = solved.targetCurve
+        let target133 = target.magnitudeDB(at: 133.0) ?? 0.0
+        let target95 = target.magnitudeDB(at: 95.0) ?? 0.0
+        let target200 = target.magnitudeDB(at: 200.0) ?? 0.0
+
+        var cut133ByTier: [CalibrationIntensity: Double] = [:]
+
+        for tier in CalibrationIntensity.allCases {
+            let preset = solved.presets[tier]!
+            #expect(!preset.sections.isEmpty)
+            #expect(preset.sections.count <= tier.maxStages)
+            #expect(preset.sections.count <= A3Constants.maxFilterStages)
+
+            // 1. Cut-only iron law + valid Q bounds
+            for s in preset.sections {
+                #expect(s.gainDB <= 0.0)
+                if s.type == .lowShelf {
+                    #expect(s.gainDB >= tier.maxLowShelfCutDB - 1e-6)
+                    #expect(s.q >= PEQSolver.lowShelfMinQ - 1e-6 && s.q <= PEQSolver.lowShelfMaxQ + 1e-6)
+                } else {
+                    #expect(s.gainDB >= tier.maxCutDB - 1e-6)
+                    #expect(s.q >= PEQSolver.minQ - 1e-6 && s.q <= tier.maxQ + 1e-6)
+                }
+            }
+
+            // 2. 400 Hz+ mid/high timbre zero-contamination iron law (<= 0.5 dB)
+            for fHigh in [400.0, 500.0, 750.0, 1_000.0, 2_000.0] {
+                let shift = abs(PEQSolver.combinedMagnitudeDB(of: preset.sections, at: fHigh, sampleRate: 48_000.0))
+                #expect(shift <= 0.50 + 1e-3, "Tier \(tier.rawValue) exceeded 0.5 dB at \(fHigh) Hz: \(shift)")
+            }
+
+            // 3. 200 Hz valley over-cut protection
+            let cut200 = PEQSolver.combinedMagnitudeDB(of: preset.sections, at: 200.0, sampleRate: 48_000.0)
+            let pred200 = raw200 + cut200
+            let preExistingDip200 = max(0.0, target200 - raw200)
+            let postDip200 = max(0.0, target200 - pred200)
+            let overCut200 = max(0.0, postDip200 - preExistingDip200)
+            #expect(overCut200 <= 1.5, "Tier \(tier.rawValue) over-cut 200 Hz valley by \(overCut200) dB")
+
+            // 4. Combined cut cap compliance
+            let denseLow = Deconvolver.canonicalFrequencyGrid(count: 256, minHz: 25.0, maxHz: 300.0)
+            let minCombined = denseLow
+                .map { PEQSolver.combinedMagnitudeDB(of: preset.sections, at: $0, sampleRate: 48_000.0) }
+                .min() ?? 0.0
+            #expect(minCombined >= tier.maxCombinedCutDB - 0.05)
+
+            // 5. Record primary 133 Hz cut depth and check loudness makeup safety
+            let cut133 = PEQSolver.combinedMagnitudeDB(of: preset.sections, at: 133.0, sampleRate: 48_000.0)
+            cut133ByTier[tier] = cut133
+            #expect(preset.makeupGainDB >= 0.0 && preset.makeupGainDB <= LoudnessMatcher.maxMakeupGainDB)
+        }
+
+        let gentleCut133 = cut133ByTier[.gentle]!
+        let standardCut133 = cut133ByTier[.standard]!
+        let strongCut133 = cut133ByTier[.strong]!
+
+        let gentleCut95 = PEQSolver.combinedMagnitudeDB(of: solved.presets[.gentle]!.sections, at: 95.0, sampleRate: 48_000.0)
+        let standardCut95 = PEQSolver.combinedMagnitudeDB(of: solved.presets[.standard]!.sections, at: 95.0, sampleRate: 48_000.0)
+        let strongCut95 = PEQSolver.combinedMagnitudeDB(of: solved.presets[.strong]!.sections, at: 95.0, sampleRate: 48_000.0)
+
+        // AC-W11-02: standard tier 133 Hz net cut >= 18 dB (residual <= +6 dB), 95 Hz substantially flattened
+        #expect(standardCut133 <= -18.0, "standard cut at 133 Hz was \(standardCut133) dB")
+        #expect((raw133 + standardCut133) - target133 <= 6.0)
+        #expect(standardCut95 <= -12.0, "standard cut at 95 Hz was \(standardCut95) dB")
+        #expect((raw95 + standardCut95) - target95 <= 8.0)
+
+        // AC-W11-02: strong tier 133 Hz net cut >= 20 dB (residual <= +4 dB)
+        #expect(strongCut133 <= -20.0, "strong cut at 133 Hz was \(strongCut133) dB")
+        #expect((raw133 + strongCut133) - target133 <= 4.0)
+        #expect(strongCut95 <= -13.0, "strong cut at 95 Hz was \(strongCut95) dB")
+
+        // AC-W11-02: gentle < standard < strong strictly monotonic and clearly distinguishable
+        #expect(gentleCut133 > standardCut133, "Expected gentle (\(gentleCut133)) less aggressive than standard (\(standardCut133))")
+        #expect(standardCut133 > strongCut133, "Expected standard (\(standardCut133)) less aggressive than strong (\(strongCut133))")
+        #expect(gentleCut95 > standardCut95 && standardCut95 > strongCut95)
+        #expect(abs(standardCut133 - gentleCut133) >= 4.0)
+        #expect(abs(strongCut133 - standardCut133) >= 1.0)
     }
 }

@@ -55,17 +55,17 @@ public enum CalibrationIntensity: String, Codable, Sendable, CaseIterable, Equat
     public var maxStages: Int {
         switch self {
         case .gentle: return 5
-        case .standard: return 6
-        case .strong: return 7
+        case .standard: return 7
+        case .strong: return 8
         }
     }
 
-    /// Maximum attenuation per narrowband peaking cut filter (negative dB).
+    /// Maximum attenuation per peaking cut filter (negative dB).
     public var maxCutDB: Double {
         switch self {
-        case .gentle: return -6.0
-        case .standard: return -11.0
-        case .strong: return -14.0
+        case .gentle: return -8.0
+        case .standard: return -16.0
+        case .strong: return -18.0
         }
     }
 
@@ -81,9 +81,9 @@ public enum CalibrationIntensity: String, Codable, Sendable, CaseIterable, Equat
     /// Hard cap on combined cascaded attenuation across 25–300 Hz (negative dB).
     public var maxCombinedCutDB: Double {
         switch self {
-        case .gentle: return -12.0
-        case .standard: return -22.0
-        case .strong: return -26.0
+        case .gentle: return -14.0
+        case .standard: return -24.0
+        case .strong: return -28.0
         }
     }
 

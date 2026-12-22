@@ -6,7 +6,7 @@ import Foundation
 public enum PEQSolver {
     public static let minFilterHz: Double = 25.0
     public static let maxFilterHz: Double = 300.0
-    public static let minQ: Double = 2.0
+    public static let minQ: Double = 1.2
     public static let lowShelfMinQ: Double = 0.55
     public static let lowShelfMaxQ: Double = 0.85
     public static let lowShelfDefaultQ: Double = 0.7071067811865476
@@ -483,13 +483,14 @@ public enum PEQSolver {
             guard bestIdx >= 0 else { break }
 
             let peakFreq = grid[bestIdx]
+            let initGain = max(maxPeakingCut, -bestExcess)
             let initQ = estimateFWHM_Q(
                 grid: grid,
                 excess: zip(pred, targetGrid).map { max(0.0, $0 - $1) },
                 peakIndex: bestIdx,
+                gainDB: initGain,
                 maxQ: maxQ
             )
-            let initGain = max(maxPeakingCut, -bestExcess)
             sections.append(BiquadSection(type: .peaking, frequencyHz: peakFreq, gainDB: initGain, q: initQ))
 
             coordinateDescent(
@@ -579,6 +580,8 @@ public enum PEQSolver {
     ) -> Double {
         var cost = 0.0
         let combinedCap = intensity.maxCombinedCutDB
+        let maxRoomExcess = zip(respGrid, targetGrid).map { $0 - $1 }.max() ?? 0.0
+        let extremeRoomMode = maxRoomExcess > 22.0
         for i in 0..<grid.count {
             let filterDB = combinedMagnitudeDB(of: sections, at: grid[i], sampleRate: sampleRate)
             let hPred = respGrid[i] + filterDB
@@ -587,8 +590,9 @@ public enum PEQSolver {
             let currentDip = max(0.0, targetGrid[i] - hPred)
             let overCut = max(0.0, currentDip - preExistingDip)
             cost += underCut * underCut + overCutPenaltyWeight * overCut * overCut
-            if overCut > 1.2 {
-                let excessOver = overCut - 1.2
+            let overCutCliff = (!extremeRoomMode || preExistingDip > 1.8) ? 1.2 : 2.5
+            if overCut > overCutCliff {
+                let excessOver = overCut - overCutCliff
                 cost += 30.0 * excessOver * excessOver
             }
             if filterDB < combinedCap {
@@ -611,6 +615,7 @@ public enum PEQSolver {
         grid: [Double],
         excess: [Double],
         peakIndex: Int,
+        gainDB: Double,
         maxQ: Double
     ) -> Double {
         let halfHeight = excess[peakIndex] * 0.5
@@ -619,7 +624,10 @@ public enum PEQSolver {
         var rightIdx = peakIndex
         while rightIdx < grid.count - 1 && excess[rightIdx] > halfHeight { rightIdx += 1 }
         let bw = max(grid[rightIdx] - grid[leftIdx], grid[peakIndex] / maxQ)
-        let qEst = grid[peakIndex] / bw
+        // Compensate for RBJ peaking cut half-gain bandwidth scaling (~1/sqrt(A))
+        let a = pow(10.0, min(0.0, gainDB) / 40.0)
+        let rbjComp = 1.0 / max(0.35, sqrt(a))
+        let qEst = (grid[peakIndex] / bw) * rbjComp
         return min(maxQ, max(minQ, qEst))
     }
 
@@ -634,8 +642,8 @@ public enum PEQSolver {
         iterations: Int
     ) {
         let fSteps: [Double] = [0.95, 1.05, 0.98, 1.02]
-        let gSteps: [Double] = [-1.5, 1.5, -0.5, 0.5]
-        let qSteps: [Double] = [0.80, 1.25, 0.90, 1.12]
+        let gSteps: [Double] = [-2.5, 2.5, -1.0, 1.0, -0.4, 0.4]
+        let qSteps: [Double] = [0.72, 1.38, 0.85, 1.18, 0.93, 1.07]
         let shelfQSteps: [Double] = [0.92, 1.08, 0.96, 1.04]
 
         let peakingCap = max(intensity.maxCutDB, intensity.maxCombinedCutDB)
@@ -666,17 +674,18 @@ public enum PEQSolver {
                     let c = objective(sections: sections, respGrid: respGrid, targetGrid: targetGrid, grid: grid, intensity: intensity, sampleRate: sampleRate)
                     if c < bestCost { bestCost = c } else { sections[idx] = cur }
                 }
-                for deltaG in gSteps {
-                    let cur = sections[idx]
-                    let candG = min(0.0, max(gCap, cur.gainDB + deltaG))
-                    sections[idx] = BiquadSection(id: cur.id, type: cur.type, frequencyHz: cur.frequencyHz, gainDB: candG, q: cur.q)
-                    let c = objective(sections: sections, respGrid: respGrid, targetGrid: targetGrid, grid: grid, intensity: intensity, sampleRate: sampleRate)
-                    if c < bestCost { bestCost = c } else { sections[idx] = cur }
-                }
                 for multQ in activeQSteps {
                     let cur = sections[idx]
                     let candQ = min(qHigh, max(qLow, cur.q * multQ))
                     sections[idx] = BiquadSection(id: cur.id, type: cur.type, frequencyHz: cur.frequencyHz, gainDB: cur.gainDB, q: candQ)
+                    let c = objective(sections: sections, respGrid: respGrid, targetGrid: targetGrid, grid: grid, intensity: intensity, sampleRate: sampleRate)
+                    if c < bestCost { bestCost = c } else { sections[idx] = cur }
+                }
+                let gUpper = (sectionType == .lowShelf) ? -1.5 : 0.0
+                for deltaG in gSteps {
+                    let cur = sections[idx]
+                    let candG = min(gUpper, max(gCap, cur.gainDB + deltaG))
+                    sections[idx] = BiquadSection(id: cur.id, type: cur.type, frequencyHz: cur.frequencyHz, gainDB: candG, q: cur.q)
                     let c = objective(sections: sections, respGrid: respGrid, targetGrid: targetGrid, grid: grid, intensity: intensity, sampleRate: sampleRate)
                     if c < bestCost { bestCost = c } else { sections[idx] = cur }
                 }
@@ -700,15 +709,25 @@ public enum PEQSolver {
         var mergedPeakings: [BiquadSection] = []
         let minOctaveGap = 1.0 / 6.0
 
+        let redundantQRatioLimit = 1.8
+
         for s in sortedPeakings {
             if let last = mergedPeakings.last, abs(log2(s.frequencyHz / last.frequencyHz)) < minOctaveGap {
-                let w1 = abs(last.gainDB)
-                let w2 = abs(s.gainDB)
-                let wSum = max(w1 + w2, 1e-6)
-                let newF = exp((w1 * log(last.frequencyHz) + w2 * log(s.frequencyHz)) / wSum)
-                let newG = max(intensity.maxCutDB, last.gainDB + s.gainDB * 0.7)
-                let newQ = min(intensity.maxQ, max(minQ, min(last.q, s.q)))
-                mergedPeakings[mergedPeakings.count - 1] = BiquadSection(type: .peaking, frequencyHz: newF, gainDB: newG, q: newQ)
+                let qRatio = max(last.q, s.q) / max(min(last.q, s.q), 1e-6)
+                let fitsSingleStage = (last.gainDB + s.gainDB) >= (intensity.maxCutDB * 0.85)
+                // Preserve layered wide-pedestal + narrow-notch or stacked extreme-peak cuts;
+                // only merge genuinely redundant same-Q sections that comfortably fit within one stage.
+                if qRatio < redundantQRatioLimit && fitsSingleStage {
+                    let w1 = abs(last.gainDB)
+                    let w2 = abs(s.gainDB)
+                    let wSum = max(w1 + w2, 1e-6)
+                    let newF = exp((w1 * log(last.frequencyHz) + w2 * log(s.frequencyHz)) / wSum)
+                    let newG = max(intensity.maxCutDB, last.gainDB + s.gainDB * 0.85)
+                    let newQ = min(intensity.maxQ, max(minQ, min(last.q, s.q)))
+                    mergedPeakings[mergedPeakings.count - 1] = BiquadSection(type: .peaking, frequencyHz: newF, gainDB: newG, q: newQ)
+                } else {
+                    mergedPeakings.append(s)
+                }
             } else {
                 mergedPeakings.append(s)
             }
@@ -719,7 +738,7 @@ public enum PEQSolver {
     }
 
     /// Enforces type-specific Q and per-stage gain bounds, and hard-caps combined cascaded attenuation across 25–300 Hz
-    /// to `intensity.maxCombinedCutDB` (-12.0 / -22.0 / -26.0 dB).
+    /// to `intensity.maxCombinedCutDB` (-14.0 / -24.0 / -28.0 dB).
     public static func enforceCombinedCutCap(
         sections: inout [BiquadSection],
         intensity: CalibrationIntensity,
@@ -788,7 +807,7 @@ public enum PEQSolver {
         sampleRate: Double
     ) {
         let checkFreqs = [400.0, 500.0, 750.0, 1_000.0, 2_000.0]
-        for _ in 0..<16 {
+        for _ in 0..<32 {
             var worstFreq = 400.0
             var maxShift = 0.0
             for f in checkFreqs {
@@ -843,9 +862,20 @@ public enum PEQSolver {
         guard !sections.isEmpty, !evalGrid.isEmpty else { return }
         let respGrid = evalGrid.map { response.magnitudeDB(at: $0) ?? 0.0 }
         let targetGrid = evalGrid.map { target.magnitudeDB(at: $0) ?? 0.0 }
+        let maxRoomExcess = zip(respGrid, targetGrid).map { $0 - $1 }.max() ?? 0.0
+        let shoulderOverCutCap: Double
+        if maxRoomExcess > 22.0 {
+            switch intensity {
+            case .gentle: shoulderOverCutCap = max(maxOverCutDB, 1.8)
+            case .standard: shoulderOverCutCap = max(maxOverCutDB, 2.8)
+            case .strong: shoulderOverCutCap = max(maxOverCutDB, 3.4)
+            }
+        } else {
+            shoulderOverCutCap = maxOverCutDB
+        }
 
-        for _ in 0..<20 {
-            var worstOverCut = 0.0
+        for _ in 0..<32 {
+            var worstViolation = 0.0
             var worstFreq = evalGrid[0]
             for i in 0..<evalGrid.count {
                 let f = evalGrid[i]
@@ -854,12 +884,16 @@ public enum PEQSolver {
                 let preExistingDip = max(0.0, targetGrid[i] - respGrid[i])
                 let currentDip = max(0.0, targetGrid[i] - hPred)
                 let overCut = max(0.0, currentDip - preExistingDip)
-                if overCut > worstOverCut {
-                    worstOverCut = overCut
+                // Strictly protect pre-existing valleys (e.g. 200 Hz SBIR dip) at maxOverCutDB (1.35 dB);
+                // allow unavoidable 2nd-order skirt margin on non-valley shoulders of extreme (>16 dB) room peaks.
+                let allowedOverCut = (preExistingDip > 1.8) ? maxOverCutDB : shoulderOverCutCap
+                let violation = overCut - allowedOverCut
+                if violation > worstViolation {
+                    worstViolation = violation
                     worstFreq = f
                 }
             }
-            if worstOverCut <= maxOverCutDB { break }
+            if worstViolation <= 0.0 { break }
 
             // Find the section contributing the most attenuation at worstFreq
             var worstIdx: Int?
