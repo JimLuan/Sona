@@ -2,7 +2,7 @@ import AcousticDSP
 import AudioEngine
 import Foundation
 import Testing
-@testable import A3App
+@testable import SonaApp
 
 @Suite("AppViewModel Error Diagnostics & Live Sample Rate Tests")
 struct AppViewModelErrorDiagnosticsTests {

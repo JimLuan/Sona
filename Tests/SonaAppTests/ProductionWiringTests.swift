@@ -2,9 +2,9 @@ import AcousticDSP
 import AudioEngine
 import Foundation
 import Testing
-@testable import A3App
+@testable import SonaApp
 
-@Suite("A3App Production Wiring Integration")
+@Suite("SonaApp Production Wiring Integration")
 @MainActor
 struct ProductionWiringTests {
     private func cleanupTestUserDefaultsSuite(_ suiteName: String) {
@@ -24,7 +24,7 @@ struct ProductionWiringTests {
     func productionAssemblyWiresAllConcreteDependencies() throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("a3-wiring-test-\(UUID().uuidString)", isDirectory: true)
-        let suiteName = "com.a3acoustic.calibrator.test.\(UUID().uuidString)"
+        let suiteName = "com.jimluan.sona.test.\(UUID().uuidString)"
         defer {
             try? FileManager.default.removeItem(at: tempRoot)
             cleanupTestUserDefaultsSuite(suiteName)
@@ -37,7 +37,7 @@ struct ProductionWiringTests {
             userDefaultsSuiteName: suiteName
         )
 
-        let vm = A3AppDependencyAssembly.makeViewModel(
+        let vm = SonaAppDependencyAssembly.makeViewModel(
             launchConfig: SnapshotLaunchConfig(state: nil, appearance: nil),
             profileBaseDirectoryURL: tempRoot.appendingPathComponent("AppSupport", isDirectory: true),
             tlsStorageDirectory: tempRoot.appendingPathComponent("TLS", isDirectory: true),
@@ -72,9 +72,9 @@ struct ProductionWiringTests {
     @Test("Snapshot launch bypasses real hardware taps, servers, storage, and uninstaller")
     func snapshotLaunchRemainsDeterministicAndIsolated() {
         let config = SnapshotLaunchConfig.parse(arguments: [
-            "A3AcousticCalibrator", "--snapshot-state", "active-ab", "--snapshot-appearance", "dark",
+            "Sona", "--snapshot-state", "active-ab", "--snapshot-appearance", "dark",
         ])
-        let vm = A3AppDependencyAssembly.makeViewModel(launchConfig: config)
+        let vm = SonaAppDependencyAssembly.makeViewModel(launchConfig: config)
 
         #expect(vm.launchConfig.state == .activeAB)
         #expect(vm.launchConfig.appearance == .dark)
@@ -96,8 +96,8 @@ struct ProductionWiringTests {
             .appendingPathComponent("a3-uninstall-test-\(UUID().uuidString)", isDirectory: true)
         let appSupportDir = tempRoot.appendingPathComponent("AppSupport", isDirectory: true)
         let cachesDir = tempRoot.appendingPathComponent("Caches", isDirectory: true)
-        let prefsFile = tempRoot.appendingPathComponent("com.a3acoustic.calibrator.test.plist")
-        let suiteName = "com.a3acoustic.calibrator.test.\(UUID().uuidString)"
+        let prefsFile = tempRoot.appendingPathComponent("com.jimluan.sona.test.plist")
+        let suiteName = "com.jimluan.sona.test.\(UUID().uuidString)"
         defer {
             try? FileManager.default.removeItem(at: tempRoot)
             cleanupTestUserDefaultsSuite(suiteName)
@@ -114,7 +114,7 @@ struct ProductionWiringTests {
             userDefaultsSuiteName: suiteName
         )
 
-        let vm = A3AppDependencyAssembly.makeViewModel(
+        let vm = SonaAppDependencyAssembly.makeViewModel(
             launchConfig: SnapshotLaunchConfig(state: nil, appearance: nil),
             profileBaseDirectoryURL: appSupportDir,
             tlsStorageDirectory: tempRoot.appendingPathComponent("TLS", isDirectory: true),
@@ -155,8 +155,8 @@ struct ProductionWiringTests {
         let isolatedCaches = tempRoot.appendingPathComponent("IsolatedCaches", isDirectory: true)
         let isolatedPrefs = tempRoot.appendingPathComponent("IsolatedPrefs.plist")
         let isolatedTLS = tempRoot.appendingPathComponent("IsolatedTLS", isDirectory: true)
-        let isolatedSuite = "com.a3acoustic.calibrator.test.\(UUID().uuidString)"
-        let explicitSuite = "com.a3acoustic.calibrator.test.\(UUID().uuidString)"
+        let isolatedSuite = "com.jimluan.sona.test.\(UUID().uuidString)"
+        let explicitSuite = "com.jimluan.sona.test.\(UUID().uuidString)"
         defer {
             try? FileManager.default.removeItem(at: tempRoot)
             cleanupTestUserDefaultsSuite(isolatedSuite)
@@ -202,7 +202,7 @@ struct ProductionWiringTests {
             preferencesPlistURL: isolatedPrefs,
             userDefaultsSuiteName: isolatedSuite
         )
-        let wiredVM = A3AppDependencyAssembly.makeViewModel(
+        let wiredVM = SonaAppDependencyAssembly.makeViewModel(
             launchConfig: SnapshotLaunchConfig(state: nil, appearance: nil),
             profileBaseDirectoryURL: isolatedAppSupport,
             tlsStorageDirectory: isolatedTLS,
@@ -218,7 +218,7 @@ struct ProductionWiringTests {
         #expect(isolatedDefaults?.string(forKey: ProfileStore.DefaultsKey.boundDeviceUID) == sampleProfile.deviceBinding.deviceUID)
 
         // 3. Explicit userDefaultsSuiteName parameter is also honored by makeViewModel
-        let explicitVM = A3AppDependencyAssembly.makeViewModel(
+        let explicitVM = SonaAppDependencyAssembly.makeViewModel(
             launchConfig: SnapshotLaunchConfig(state: nil, appearance: nil),
             profileBaseDirectoryURL: isolatedAppSupport,
             userDefaultsSuiteName: explicitSuite,

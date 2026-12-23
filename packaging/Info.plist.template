@@ -5,17 +5,17 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>zh-Hans</string>
 	<key>CFBundleDisplayName</key>
-	<string>房间声学校准</string>
+	<string>Sona</string>
 	<key>CFBundleExecutable</key>
-	<string>A3AcousticCalibrator</string>
+	<string>Sona</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.a3acoustic.calibrator</string>
+	<string>com.jimluan.sona</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>A3AcousticCalibrator</string>
+	<string>Sona</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>

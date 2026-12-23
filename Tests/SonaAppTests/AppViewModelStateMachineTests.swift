@@ -2,9 +2,9 @@ import AcousticDSP
 import AudioEngine
 import Foundation
 import Testing
-@testable import A3App
+@testable import SonaApp
 
-@Suite("A3App Wave 9 State Machine & Permission Probe Tests")
+@Suite("SonaApp Wave 9 State Machine & Permission Probe Tests")
 struct AppViewModelStateMachineTests {
 
     private final class StubPermissionProbe: SystemPermissionProbing, @unchecked Sendable {
@@ -375,10 +375,10 @@ struct AppViewModelStateMachineTests {
             .appendingPathComponent("a3-wave9-isolation-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
 
-        let vm = A3AppDependencyAssembly.makeViewModel(
+        let vm = SonaAppDependencyAssembly.makeViewModel(
             launchConfig: SnapshotLaunchConfig(state: nil, appearance: nil),
             permissionProbe: StubPermissionProbe(),
-            arguments: ["A3AcousticCalibrator", "--profile-dir", tmpDir.path]
+            arguments: ["Sona", "--profile-dir", tmpDir.path]
         )
         let store = vm.profileStore as? ProfileStore
         #expect(store?.baseDirectoryURL.standardizedFileURL.path == tmpDir.standardizedFileURL.path)
@@ -567,5 +567,58 @@ struct AppViewModelStateMachineTests {
         #expect(gentleMetrics?.afterCurve != strongMetrics?.afterCurve)
         #expect(gentleMetrics?.effectivePeakReductionDB != stdMetrics?.effectivePeakReductionDB)
         #expect(strongMetrics?.effectivePeakReductionDB != stdMetrics?.effectivePeakReductionDB)
+    }
+
+    @Test("Switching to another output device and switching back automatically resumes calibration when previously active")
+    @MainActor
+    func switchingAwayAndBackResumesCalibrationWhenPreviouslyActive() async {
+        let probe = StubPermissionProbe(
+            micState: .granted,
+            audioResult: AudioCaptureProbeResult(state: .granted)
+        )
+        let dsp = SpyDSP()
+        let tap = SpyTap()
+        let store = InMemoryProfileStore()
+        store.savedProfile = A3SampleAcousticFixtures.makeSampleProfile()
+
+        let vm = AppViewModel(
+            dspController: dsp,
+            tapController: tap,
+            deviceMonitor: StubDeviceMonitor(),
+            profileStore: store,
+            permissionProbe: probe,
+            launchConfig: SnapshotLaunchConfig(state: nil, appearance: nil)
+        )
+
+        await vm.bootstrap()
+        #expect(vm.appState == .activeABPreview(isCalibratedB: true, intensity: .standard))
+        #expect(await tap.isRunning == true)
+        let startsAfterBootstrap = await tap.startCount
+
+        // 1. Switch away to built-in speakers -> enters .deviceDisconnected and stops Tap
+        await vm.handleOutputDeviceChanged(A3SampleAcousticFixtures.sampleBuiltInSpeaker)
+        #expect(vm.appState == .deviceDisconnected(boundDeviceName: A3SampleAcousticFixtures.sampleSpeaker.name))
+        #expect(await tap.isRunning == false)
+
+        // Duplicate callback while still on another device must not lose resume intent
+        await vm.handleOutputDeviceChanged(A3SampleAcousticFixtures.sampleBuiltInSpeaker)
+        #expect(vm.appState == .deviceDisconnected(boundDeviceName: A3SampleAcousticFixtures.sampleSpeaker.name))
+
+        // 2. Switch back to bound calibrated speaker -> must auto-resume B-mode and restart Tap
+        await vm.handleOutputDeviceChanged(A3SampleAcousticFixtures.sampleSpeaker)
+        #expect(vm.appState == .activeABPreview(isCalibratedB: true, intensity: .standard))
+        #expect(vm.isCalibratedB == true)
+        #expect(await tap.isRunning == true)
+        #expect(await tap.startCount == startsAfterBootstrap + 1)
+
+        // 3. Explicit bypass before switching away must remain bypassed when switching back
+        await vm.restoreOriginalSound()
+        #expect(vm.appState == .bypassedOriginal)
+        await vm.handleOutputDeviceChanged(A3SampleAcousticFixtures.sampleBuiltInSpeaker)
+        #expect(vm.appState == .deviceDisconnected(boundDeviceName: A3SampleAcousticFixtures.sampleSpeaker.name))
+        await vm.handleOutputDeviceChanged(A3SampleAcousticFixtures.sampleSpeaker)
+        #expect(vm.appState == .bypassedOriginal)
+        #expect(vm.isCalibratedB == false)
+        #expect(await tap.isRunning == false)
     }
 }

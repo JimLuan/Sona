@@ -2,10 +2,10 @@ import Foundation
 
 /// Global frozen constants shared across all modules.
 public enum A3Constants {
-    public static let bundleIdentifier = "com.a3acoustic.calibrator"
-    public static let appDisplayName = "房间声学校准"
-    public static let appBundleName = "A3AcousticCalibrator.app"
-    public static let appSupportFolderName = "A3AcousticCalibrator"
+    public static let bundleIdentifier = "com.jimluan.sona"
+    public static let appDisplayName = "Sona"
+    public static let appBundleName = "Sona.app"
+    public static let appSupportFolderName = "Sona"
     public static let maxFilterStages = 8
     public static let crossfadeDurationSeconds: Double = 0.030
     public static let threePointShiftDistanceCM: Double = 30.0

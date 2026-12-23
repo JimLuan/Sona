@@ -2,13 +2,13 @@
 import PackageDescription
 
 let package = Package(
-    name: "A3AcousticCalibrator",
+    name: "Sona",
     defaultLocalization: "zh-Hans",
     platforms: [
         .macOS(.v15),
     ],
     products: [
-        .executable(name: "A3AcousticCalibrator", targets: ["A3App"]),
+        .executable(name: "Sona", targets: ["SonaApp"]),
         .library(name: "AcousticDSP", targets: ["AcousticDSP"]),
         .library(name: "AudioEngine", targets: ["AudioEngine"]),
     ],
@@ -51,9 +51,9 @@ let package = Package(
             ]
         ),
         .executableTarget(
-            name: "A3App",
+            name: "SonaApp",
             dependencies: ["AudioEngine", "AcousticDSP", "CRealtimeDSP"],
-            path: "Sources/A3App",
+            path: "Sources/SonaApp",
             swiftSettings: [
                 .swiftLanguageMode(.v6),
             ],
@@ -82,9 +82,9 @@ let package = Package(
             ]
         ),
         .testTarget(
-            name: "A3AppTests",
-            dependencies: ["A3App", "AudioEngine", "AcousticDSP", "CRealtimeDSP"],
-            path: "Tests/A3AppTests",
+            name: "SonaAppTests",
+            dependencies: ["SonaApp", "AudioEngine", "AcousticDSP", "CRealtimeDSP"],
+            path: "Tests/SonaAppTests",
             swiftSettings: [
                 .swiftLanguageMode(.v6),
             ]

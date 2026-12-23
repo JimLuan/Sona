@@ -129,7 +129,7 @@ public actor LanWebMicServer: LanMicSessionProviding {
     private let preferredPort: UInt16
     private let useTLS: Bool
     private let tlsStorageDirectory: URL?
-    private let networkQueue = DispatchQueue(label: "com.a3acoustic.calibrator.lan-web-mic", qos: .userInitiated)
+    private let networkQueue = DispatchQueue(label: "com.jimluan.sona.lan-web-mic", qos: .userInitiated)
 
     private var listener: NWListener?
     private var activeConnections: [ObjectIdentifier: NWConnection] = [:]

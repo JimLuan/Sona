@@ -17,7 +17,7 @@ public actor ProcessTapController: ProcessTapControlling {
 
     private let dspEngine: RealtimeDSPEngine
     private let handlesLock = OSAllocatedUnfairLock(initialState: ActiveHandles())
-    private let listenerQueue = DispatchQueue(label: "com.a3acoustic.calibrator.tap.samplerate")
+    private let listenerQueue = DispatchQueue(label: "com.jimluan.sona.tap.samplerate")
 
     private var _isRunning: Bool = false
     private var _activeDeviceUID: String?
@@ -71,7 +71,7 @@ public actor ProcessTapController: ProcessTapControlling {
             deviceUID: targetOutputDeviceUID,
             stream: 0
         )
-        tapDesc.name = "A3AcousticCalibratorTap"
+        tapDesc.name = "SonaTap"
         tapDesc.isPrivate = true
         tapDesc.isExclusive = true
         tapDesc.muteBehavior = .mutedWhenTapped

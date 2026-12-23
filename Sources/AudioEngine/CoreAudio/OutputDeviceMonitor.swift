@@ -12,7 +12,7 @@ public enum AutoBindingDecision: Sendable, Equatable {
 
 /// Monitors macOS CoreAudio input/output devices, default output route changes, and UID auto-binding.
 public final class OutputDeviceMonitor: OutputDeviceMonitoring, Sendable {
-    private let listenerQueue = DispatchQueue(label: "com.a3acoustic.calibrator.device.monitor")
+    private let listenerQueue = DispatchQueue(label: "com.jimluan.sona.device.monitor")
 
     public init() {}
 

@@ -222,10 +222,10 @@ public struct RootContentView: View {
     }
 }
 
-/// Production dependency assembly for A3App.
+/// Production dependency assembly for SonaApp.
 /// Normal launches wire concrete `AudioEngine` implementations; deterministic `--snapshot-state`
 /// launches intentionally bypass hardware taps, servers, and storage so UI snapshots remain pure.
-public enum A3AppDependencyAssembly {
+public enum SonaAppDependencyAssembly {
     static func parseCLIValue(_ flag: String, arguments: [String] = CommandLine.arguments) -> String? {
         guard let idx = arguments.firstIndex(of: flag), idx + 1 < arguments.count else { return nil }
         return arguments[idx + 1]
@@ -323,11 +323,11 @@ public enum A3AppDependencyAssembly {
 }
 
 @MainActor
-final class A3AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class SonaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let viewModel: AppViewModel
 
     init(launchConfig: SnapshotLaunchConfig = .parse()) {
-        self.viewModel = A3AppDependencyAssembly.makeViewModel(launchConfig: launchConfig)
+        self.viewModel = SonaAppDependencyAssembly.makeViewModel(launchConfig: launchConfig)
         super.init()
     }
     private var mainWindow: NSWindow?
@@ -429,7 +429,7 @@ final class A3AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 }
 
 @main
-struct A3AcousticCalibratorMain {
+struct SonaMain {
     static func main() {
         if CommandLine.arguments.contains("--run-real-selftest") {
             RealSelfTestRunner.runAndExit()
@@ -445,7 +445,7 @@ struct A3AcousticCalibratorMain {
         }
         MainActor.assumeIsolated {
             let app = NSApplication.shared
-            let delegate = A3AppDelegate()
+            let delegate = SonaAppDelegate()
             app.delegate = delegate
             app.setActivationPolicy(.regular)
             app.run()

@@ -6,4 +6,4 @@ cd "$ROOT_DIR"
 
 "$ROOT_DIR/scripts/build_app.sh"
 "$ROOT_DIR/scripts/build_dmg.sh"
-echo "[package_app] Successfully generated dist/A3AcousticCalibrator.app and dist/A3AcousticCalibrator.dmg"
+echo "[package_app] Successfully generated dist/Sona.app and dist/Sona.dmg"

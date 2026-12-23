@@ -2,7 +2,7 @@ import AcousticDSP
 import AudioEngine
 import Foundation
 import Testing
-@testable import A3App
+@testable import SonaApp
 
 // MARK: - Protocol Mocks (Strict Swift 6 Sendable)
 
@@ -449,7 +449,7 @@ struct AppViewModelTests {
     @Test("Snapshot launch config parses CLI flags and initializes deterministic states")
     func snapshotLaunchConfigParsing() {
         let cfg = SnapshotLaunchConfig.parse(arguments: [
-            "A3AcousticCalibrator",
+            "Sona",
             "--snapshot-state", "menubar-popover",
             "--snapshot-appearance", "dark",
         ])

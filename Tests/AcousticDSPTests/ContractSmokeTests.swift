@@ -103,7 +103,7 @@ struct ContractSmokeTests {
 
     @Test("Intensity presets and frozen constants match spec addendum")
     func intensityConstraintsAndFrozenConstants() {
-        #expect(A3Constants.bundleIdentifier == "com.a3acoustic.calibrator")
+        #expect(A3Constants.bundleIdentifier == "com.jimluan.sona")
         #expect(A3Constants.threePointShiftDistanceCM == 30.0)
         #expect(A3Constants.levelCheckDurationSeconds == 1.0)
         #expect(A3Constants.levelCheckTargetDBFS == -18.0)

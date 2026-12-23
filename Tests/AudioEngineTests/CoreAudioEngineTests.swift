@@ -19,7 +19,7 @@ struct CoreAudioEngineTests {
             targetOutputDeviceUID: targetUID
         )
 
-        #expect(desc.name == "A3AcousticCalibratorTap")
+        #expect(desc.name == "SonaTap")
         #expect(desc.isPrivate == true)
         #expect(desc.isExclusive == true)
         #expect(desc.muteBehavior == .mutedWhenTapped)
@@ -436,13 +436,13 @@ struct CoreAudioEngineTests {
 
     // MARK: - 5. ProfileStore & CleanUninstaller
 
-    @Test("ProfileStore persists and clears CalibrationProfile under com.a3acoustic.calibrator")
+    @Test("ProfileStore persists and clears CalibrationProfile under com.jimluan.sona")
     func profileStoreRoundTripAndClear() throws {
-        #expect(AudioEngineConstants.bundleIdentifier == "com.a3acoustic.calibrator")
+        #expect(AudioEngineConstants.bundleIdentifier == "com.jimluan.sona")
 
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("a3-profile-test-\(UUID().uuidString)", isDirectory: true)
-        let suite = "com.a3acoustic.calibrator.test.\(UUID().uuidString)"
+        let suite = "com.jimluan.sona.test.\(UUID().uuidString)"
         defer {
             try? FileManager.default.removeItem(at: tempDir)
             cleanupTestUserDefaultsSuite(suite)
@@ -473,8 +473,8 @@ struct CoreAudioEngineTests {
             .appendingPathComponent("a3-uninstall-test-\(UUID().uuidString)", isDirectory: true)
         let appSupport = root.appendingPathComponent("ApplicationSupport", isDirectory: true)
         let caches = root.appendingPathComponent("Caches", isDirectory: true)
-        let prefsPlist = root.appendingPathComponent("com.a3acoustic.calibrator.plist")
-        let suite = "com.a3acoustic.calibrator.uninstall.\(UUID().uuidString)"
+        let prefsPlist = root.appendingPathComponent("com.jimluan.sona.plist")
+        let suite = "com.jimluan.sona.uninstall.\(UUID().uuidString)"
         defer {
             try? FileManager.default.removeItem(at: root)
             cleanupTestUserDefaultsSuite(suite)

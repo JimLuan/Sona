@@ -1,16 +1,16 @@
 import AcousticDSP
 import Foundation
 
-/// Persists calibration profiles and speaker UID bindings under the unified com.a3acoustic.calibrator identity.
+/// Persists calibration profiles and speaker UID bindings under the unified com.jimluan.sona identity.
 public final class ProfileStore: ProfileStoring, Sendable {
     public enum DefaultsKey {
-        public static let boundDeviceUID = "com.a3acoustic.calibrator.boundDeviceUID"
-        public static let boundDeviceName = "com.a3acoustic.calibrator.boundDeviceName"
-        public static let autoEnableOnConnect = "com.a3acoustic.calibrator.autoEnableOnConnect"
-        public static let selectedIntensity = "com.a3acoustic.calibrator.selectedIntensity"
-        public static let loudnessAlignEnabled = "com.a3acoustic.calibrator.loudnessAlignEnabled"
-        public static let skippedMacMicrophoneForPhone = "com.a3acoustic.calibrator.skippedMacMicrophoneForPhone"
-        public static let lastVerifiedAudioCaptureAt = "com.a3acoustic.calibrator.lastVerifiedAudioCaptureAt"
+        public static let boundDeviceUID = "com.jimluan.sona.boundDeviceUID"
+        public static let boundDeviceName = "com.jimluan.sona.boundDeviceName"
+        public static let autoEnableOnConnect = "com.jimluan.sona.autoEnableOnConnect"
+        public static let selectedIntensity = "com.jimluan.sona.selectedIntensity"
+        public static let loudnessAlignEnabled = "com.jimluan.sona.loudnessAlignEnabled"
+        public static let skippedMacMicrophoneForPhone = "com.jimluan.sona.skippedMacMicrophoneForPhone"
+        public static let lastVerifiedAudioCaptureAt = "com.jimluan.sona.lastVerifiedAudioCaptureAt"
     }
 
     public let baseDirectoryURL: URL

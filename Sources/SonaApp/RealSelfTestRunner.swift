@@ -260,7 +260,7 @@ public enum RealSelfTestRunner {
         let cachesDir = tempRoot.appendingPathComponent("Caches", isDirectory: true)
         let prefsFile = tempRoot.appendingPathComponent("Prefs.plist")
         let tlsDir = tempRoot.appendingPathComponent("TLS", isDirectory: true)
-        let suiteName = "com.a3acoustic.calibrator.selftest.\(UUID().uuidString)"
+        let suiteName = "com.jimluan.sona.selftest.\(UUID().uuidString)"
         defer {
             try? FileManager.default.removeItem(at: tempRoot)
             cleanupIsolatedSuite(suiteName)
@@ -272,7 +272,7 @@ public enum RealSelfTestRunner {
             preferencesPlistURL: prefsFile,
             userDefaultsSuiteName: suiteName
         )
-        let vm = A3AppDependencyAssembly.makeViewModel(
+        let vm = SonaAppDependencyAssembly.makeViewModel(
             launchConfig: SnapshotLaunchConfig(state: nil, appearance: nil),
             profileBaseDirectoryURL: appSupportDir,
             userDefaultsSuiteName: suiteName,

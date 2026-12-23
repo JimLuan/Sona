@@ -17,9 +17,9 @@ mkdir -p "$DIST_DIR" "$TMP_DIR"
 REPORT_JSON="$DIST_DIR/real-verification-report.json"
 REPORT_MD="$DIST_DIR/real-verification-report.md"
 
-APP_BUNDLE="$DIST_DIR/A3AcousticCalibrator.app"
-APP_BIN="$APP_BUNDLE/Contents/MacOS/A3AcousticCalibrator"
-DMG_PATH="$DIST_DIR/A3AcousticCalibrator.dmg"
+APP_BUNDLE="$DIST_DIR/Sona.app"
+APP_BIN="$APP_BUNDLE/Contents/MacOS/Sona"
+DMG_PATH="$DIST_DIR/Sona.dmg"
 
 START_ISO="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 START_EPOCH="$(python3 -c 'import time; print(f"{time.time():.3f}")')"
@@ -32,7 +32,7 @@ BEFORE_CRASHES_FILE="$TMP_DIR/crashes_before.txt"
 AFTER_CRASHES_FILE="$TMP_DIR/crashes_after.txt"
 : > "$BEFORE_CRASHES_FILE"
 if [[ -d "$DIAG_DIR" ]]; then
-  find "$DIAG_DIR" -maxdepth 2 -name "*A3AcousticCalibrator*" 2>/dev/null | sort > "$BEFORE_CRASHES_FILE" || true
+  find "$DIAG_DIR" -maxdepth 2 -name "*Sona*" 2>/dev/null | sort > "$BEFORE_CRASHES_FILE" || true
 fi
 
 now_sec() {
@@ -395,11 +395,11 @@ echo ">>> [Layer 4] Running crash watchdog & macOS Unified Log audit..."
 T0="$(now_sec)"
 : > "$AFTER_CRASHES_FILE"
 if [[ -d "$DIAG_DIR" ]]; then
-  find "$DIAG_DIR" -maxdepth 2 -name "*A3AcousticCalibrator*" 2>/dev/null | sort > "$AFTER_CRASHES_FILE" || true
+  find "$DIAG_DIR" -maxdepth 2 -name "*Sona*" 2>/dev/null | sort > "$AFTER_CRASHES_FILE" || true
 fi
 
 UNIFIED_LOG_FILE="$TMP_DIR/layer4_unified_log.txt"
-log show --last 2m --style compact --predicate 'process == "A3AcousticCalibrator"' >"$UNIFIED_LOG_FILE" 2>&1 || true
+log show --last 2m --style compact --predicate 'process == "Sona"' >"$UNIFIED_LOG_FILE" 2>&1 || true
 T1="$(now_sec)"
 L4_ELAPSED="$(diff_sec "$T0" "$T1")"
 echo "    audit elapsed=${L4_ELAPSED}s"
@@ -739,8 +739,8 @@ if overall_status == "BLOCKED_TCC":
         f"> 本次实测中**零代码/构建/DSP/LAN/GUI/崩溃/日志缺陷**，但以下硬件采集项因当前无头/终端环境缺少 macOS TCC 权限被阻塞：`{', '.join(tcc_blocked_items)}`。",
         ">",
         "> **请在 macOS 系统设置完成授权后复跑**：",
-        "> 1. 打开 **系统设置 → 隐私与安全性 → 麦克风**，勾选你的终端应用与 `A3AcousticCalibrator.app`。",
-        "> 2. 打开 **系统设置 → 隐私与安全性 → 录屏与系统录音（仅系统音频录音）**，勾选你的终端应用与 `A3AcousticCalibrator.app`。",
+        "> 1. 打开 **系统设置 → 隐私与安全性 → 麦克风**，勾选你的终端应用与 `Sona.app`。",
+        "> 2. 打开 **系统设置 → 隐私与安全性 → 录屏与系统录音（仅系统音频录音）**，勾选你的终端应用与 `Sona.app`。",
         "> 3. 授权完成后在仓库根目录复跑：",
         ">    ```bash",
         ">    ./scripts/run_real_verification.sh",
@@ -801,8 +801,8 @@ lines += [
     "",
     "## 5. Layer 4 — 崩溃看门狗与系统日志审计",
     "",
-    f"- 运行窗口内 `~/Library/Logs/DiagnosticReports/*A3AcousticCalibrator*` 新增崩溃报告数：**{len(new_crashes)}**",
-    f"- `log show --last 2m --predicate 'process == \"A3AcousticCalibrator\"'` 扫描行数：**{len(log_lines)}**",
+    f"- 运行窗口内 `~/Library/Logs/DiagnosticReports/*Sona*` 新增崩溃报告数：**{len(new_crashes)}**",
+    f"- `log show --last 2m --predicate 'process == \"Sona\"'` 扫描行数：**{len(log_lines)}**",
     "- 关键错误计数：" + ", ".join(f"`{k}={v['count']}`" for k, v in audit_hits.items()),
     "",
 ]

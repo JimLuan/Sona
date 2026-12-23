@@ -5,9 +5,9 @@ import Foundation
 
 /// Shared identifiers and defaults aligned with frozen-spec-addendum P0-1.
 public enum AudioEngineConstants {
-    public static let bundleIdentifier = "com.a3acoustic.calibrator"
-    public static let appSupportFolderName = "A3AcousticCalibrator"
-    public static let privateAggregateUIDPrefix = "com.a3acoustic.calibrator.agg."
+    public static let bundleIdentifier = "com.jimluan.sona"
+    public static let appSupportFolderName = "Sona"
+    public static let privateAggregateUIDPrefix = "com.jimluan.sona.agg."
     public static let defaultSampleRate: Double = 48_000.0
 }
 

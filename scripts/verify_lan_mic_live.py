@@ -2,7 +2,7 @@
 """
 Layer 2: Real LAN HTTPS Mobile Microphone End-to-End Verification Script.
 
-Launches the real A3AcousticCalibrator binary in `--serve-lan-mic-selftest` mode
+Launches the real Sona binary in `--serve-lan-mic-selftest` mode
 (running real NWListener + SelfSignedTLSIdentity) and verifies via real Python TLS sockets:
   1. Missing / invalid token rejected with HTTP 401 or 403 on /status, /api/state, and /api/audio.
   2. Valid token GET /status and GET /api/state return HTTP 200 with valid phase JSON.
@@ -344,8 +344,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Layer 2: Real LAN HTTPS Mobile Mic E2E Verification")
     parser.add_argument(
         "--app-bin",
-        default="dist/A3AcousticCalibrator.app/Contents/MacOS/A3AcousticCalibrator",
-        help="Path to the A3AcousticCalibrator executable",
+        default="dist/Sona.app/Contents/MacOS/Sona",
+        help="Path to the Sona executable",
     )
     parser.add_argument(
         "--report-json",

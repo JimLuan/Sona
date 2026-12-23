@@ -1,7 +1,7 @@
 import AcousticDSP
 import Foundation
 import Testing
-@testable import A3App
+@testable import SonaApp
 
 @Suite("FrequencyCurvePlotScale & Deep-Null Projection Guard Tests")
 struct FrequencyCurvePlotScaleTests {

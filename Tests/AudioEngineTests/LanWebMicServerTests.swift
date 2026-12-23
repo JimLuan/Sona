@@ -111,7 +111,7 @@ struct LanWebMicServerTests {
         #expect(html.contains("/api/state"))
         #expect(html.contains("/api/audio"))
         #expect(html.contains("点一下开启手机麦克风"))
-        #expect(html.contains("<title>手机测音助手</title>"))
+        #expect(html.contains("<title>Sona · 手机测音助手</title>"))
         #expect(!html.contains("A3 手机测音助手"))
     }
 
@@ -260,7 +260,7 @@ struct LanWebMicServerTests {
             { _, _, complete in
                 complete(true)
             },
-            DispatchQueue(label: "com.a3acoustic.calibrator.test-tls-verify")
+            DispatchQueue(label: "com.jimluan.sona.test-tls-verify")
         )
         let params = NWParameters(tls: tlsOptions, tcp: NWProtocolTCP.Options())
         let endpoint = NWEndpoint.hostPort(
@@ -268,7 +268,7 @@ struct LanWebMicServerTests {
             port: NWEndpoint.Port(rawValue: port)!
         )
         let connection = NWConnection(to: endpoint, using: params)
-        let queue = DispatchQueue(label: "com.a3acoustic.calibrator.test-tls-client")
+        let queue = DispatchQueue(label: "com.jimluan.sona.test-tls-client")
 
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             connection.stateUpdateHandler = { state in

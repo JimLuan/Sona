@@ -190,6 +190,7 @@ public final class AppViewModel: ObservableObject {
     private var orchestratorProgressTask: Task<Void, Never>?
     private var preWizardSnapshot: PreWizardSnapshot?
     private var wizardSessionToken: UInt64 = 0
+    private var shouldResumeCalibrationOnReconnect: Bool = false
     public let launchConfig: SnapshotLaunchConfig
 
     public init(
@@ -440,6 +441,9 @@ public final class AppViewModel: ObservableObject {
             return
         }
         if autoEnableOnConnect && currentOutputDevice?.uid != profile.deviceBinding.deviceUID {
+            if isCalibratedB {
+                shouldResumeCalibrationOnReconnect = true
+            }
             stopReferenceTrackIfNeeded()
             dspController?.setABMode(calibratedB: false)
             await tapController?.stop()
@@ -449,6 +453,10 @@ public final class AppViewModel: ObservableObject {
         }
         if case .wizard = appState { return }
         if case .silentTapRecovery = appState { return }
+        if case .deviceDisconnected = appState, shouldResumeCalibrationOnReconnect {
+            shouldResumeCalibrationOnReconnect = false
+            isCalibratedB = true
+        }
         if !isCalibratedB {
             // User explicitly bypassed to original sound (e.g. "恢复原声" / A-mode):
             // never auto-restart ProcessTap on CoreAudio device-change callbacks
@@ -1115,6 +1123,7 @@ public final class AppViewModel: ObservableObject {
     public func setABMode(calibratedB: Bool) {
         guard activeProfile != nil else { return }
         if case .deviceDisconnected = appState { return }
+        if !calibratedB { shouldResumeCalibrationOnReconnect = false }
         isCalibratedB = calibratedB
         dspController?.setABMode(calibratedB: calibratedB)
         appState = calibratedB ? .activeABPreview(isCalibratedB: true, intensity: selectedIntensity) : .bypassedOriginal
@@ -1134,6 +1143,7 @@ public final class AppViewModel: ObservableObject {
             dspController?.setABMode(calibratedB: true)
             appState = .activeABPreview(isCalibratedB: true, intensity: selectedIntensity)
         } else {
+            shouldResumeCalibrationOnReconnect = false
             isCalibratedB = false
             dspController?.setABMode(calibratedB: false)
             appState = .bypassedOriginal
@@ -1283,6 +1293,7 @@ public final class AppViewModel: ObservableObject {
 
     public func restoreOriginalSound() async {
         stopReferenceTrackIfNeeded()
+        shouldResumeCalibrationOnReconnect = false
         isCalibratedB = false
         dspController?.setABMode(calibratedB: false)
         if activeProfile != nil { appState = .bypassedOriginal }

@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 OUT_DIR="${1:-$ROOT_DIR/dist/snapshots}"
-APP_BIN="$ROOT_DIR/dist/A3AcousticCalibrator.app/Contents/MacOS/A3AcousticCalibrator"
+APP_BIN="$ROOT_DIR/dist/Sona.app/Contents/MacOS/Sona"
 
 # 1. Hard gate: verify Screen Recording permission via CGPreflightScreenCaptureAccess()
 if ! swift -e 'import CoreGraphics; import Foundation; exit(CGPreflightScreenCaptureAccess() ? 0 : 1)'; then
