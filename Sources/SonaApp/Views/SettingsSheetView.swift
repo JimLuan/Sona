@@ -26,47 +26,69 @@ public struct SettingsSheetView: View {
                 .controlSize(.small)
             }
 
-            // Section 1: Output Device Auto-Binding
+            // Section 1: Multi-Device Calibration Profiles
             VStack(alignment: .leading, spacing: 12) {
-                Text("音箱自动绑定")
+                Text("多设备校准档案")
                     .font(DesignTokens.fontBodySemibold)
                     .foregroundStyle(DesignTokens.textPrimary)
 
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("已绑定音箱")
+                        Text("当前输出设备")
                             .font(DesignTokens.fontCaption)
                             .foregroundStyle(DesignTokens.textSecondary)
-                        Text(viewModel.boundDeviceName)
+                        Text(viewModel.currentOutputDevice?.name ?? viewModel.boundDeviceName)
                             .font(DesignTokens.fontBodyMedium)
                             .foregroundStyle(DesignTokens.textPrimary)
                     }
                     Spacer()
-                    Menu("更换音箱") {
-                        ForEach(viewModel.availableOutputDevices) { device in
-                            Button(device.name) {
-                                Task { await viewModel.rebindOutputDevice(device) }
+                    Text(viewModel.activeProfile != nil ? "已校准" : "未校准")
+                        .font(DesignTokens.fontCaptionMedium)
+                        .foregroundStyle(viewModel.activeProfile != nil ? DesignTokens.accentCalibrated : DesignTokens.textSecondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            Capsule()
+                                .fill((viewModel.activeProfile != nil ? DesignTokens.accentCalibrated : DesignTokens.textSecondary).opacity(0.14))
+                        )
+                }
+
+                if !viewModel.savedProfiles.isEmpty {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("已保存的设备（切换输出时自动匹配）")
+                            .font(DesignTokens.fontCaption)
+                            .foregroundStyle(DesignTokens.textSecondary)
+                        ForEach(viewModel.savedProfiles, id: \.deviceBinding.deviceUID) { profile in
+                            HStack {
+                                Image(systemName: "hifispeaker.fill")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(
+                                        profile.deviceBinding.deviceUID == viewModel.currentOutputDevice?.uid
+                                            ? DesignTokens.accentCalibrated
+                                            : DesignTokens.textSecondary
+                                    )
+                                Text(profile.deviceBinding.deviceName)
+                                    .font(DesignTokens.fontBody)
+                                    .foregroundStyle(DesignTokens.textPrimary)
+                                    .lineLimit(1)
+                                Spacer()
+                                Button {
+                                    Task { await viewModel.deleteSavedProfile(forDeviceUID: profile.deviceBinding.deviceUID) }
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(DesignTokens.textSecondary)
+                                }
+                                .buttonStyle(.plain)
+                                .help("删除此设备的校准档案")
                             }
+                            .padding(.vertical, 2)
                         }
                     }
-                    .controlSize(.small)
                 }
 
                 Divider()
-
-                Toggle(isOn: Binding(
-                    get: { viewModel.autoEnableOnConnect },
-                    set: { enabled in Task { await viewModel.setAutoEnableOnConnect(enabled) } }
-                )) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("仅在连接已绑定音箱时自动开启校准")
-                            .font(DesignTokens.fontBody)
-                        Text("切换到耳机或内置扬声器时自动切回系统原声")
-                            .font(DesignTokens.fontCaption)
-                            .foregroundStyle(DesignTokens.textSecondary)
-                    }
-                }
-                .toggleStyle(.switch)
 
                 Toggle(isOn: Binding(
                     get: { viewModel.launchAtLogin },

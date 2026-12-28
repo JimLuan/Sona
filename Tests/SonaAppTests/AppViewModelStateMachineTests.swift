@@ -595,16 +595,17 @@ struct AppViewModelStateMachineTests {
         #expect(await tap.isRunning == true)
         let startsAfterBootstrap = await tap.startCount
 
-        // 1. Switch away to built-in speakers -> enters .deviceDisconnected and stops Tap
+        // 1. Switch away to uncalibrated built-in speakers -> enters .emptyUncalibrated and stops Tap
         await vm.handleOutputDeviceChanged(A3SampleAcousticFixtures.sampleBuiltInSpeaker)
-        #expect(vm.appState == .deviceDisconnected(boundDeviceName: A3SampleAcousticFixtures.sampleSpeaker.name))
+        #expect(vm.appState == .emptyUncalibrated)
+        #expect(vm.activeProfile == nil)
         #expect(await tap.isRunning == false)
 
         // Duplicate callback while still on another device must not lose resume intent
         await vm.handleOutputDeviceChanged(A3SampleAcousticFixtures.sampleBuiltInSpeaker)
-        #expect(vm.appState == .deviceDisconnected(boundDeviceName: A3SampleAcousticFixtures.sampleSpeaker.name))
+        #expect(vm.appState == .emptyUncalibrated)
 
-        // 2. Switch back to bound calibrated speaker -> must auto-resume B-mode and restart Tap
+        // 2. Switch back to calibrated speaker -> must auto-resume B-mode and restart Tap
         await vm.handleOutputDeviceChanged(A3SampleAcousticFixtures.sampleSpeaker)
         #expect(vm.appState == .activeABPreview(isCalibratedB: true, intensity: .standard))
         #expect(vm.isCalibratedB == true)
@@ -615,7 +616,7 @@ struct AppViewModelStateMachineTests {
         await vm.restoreOriginalSound()
         #expect(vm.appState == .bypassedOriginal)
         await vm.handleOutputDeviceChanged(A3SampleAcousticFixtures.sampleBuiltInSpeaker)
-        #expect(vm.appState == .deviceDisconnected(boundDeviceName: A3SampleAcousticFixtures.sampleSpeaker.name))
+        #expect(vm.appState == .emptyUncalibrated)
         await vm.handleOutputDeviceChanged(A3SampleAcousticFixtures.sampleSpeaker)
         #expect(vm.appState == .bypassedOriginal)
         #expect(vm.isCalibratedB == false)

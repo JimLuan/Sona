@@ -149,6 +149,7 @@ public final class AppViewModel: ObservableObject {
     @Published public var currentOutputDevice: AudioDeviceDescriptor?
 
     @Published public var activeProfile: CalibrationProfile?
+    @Published public var savedProfiles: [CalibrationProfile] = []
     @Published public var isCalibratedB: Bool = true
     @Published public var selectedIntensity: CalibrationIntensity = .standard
     @Published public var loudnessAlignEnabled: Bool = true
@@ -190,6 +191,7 @@ public final class AppViewModel: ObservableObject {
     private var orchestratorProgressTask: Task<Void, Never>?
     private var preWizardSnapshot: PreWizardSnapshot?
     private var wizardSessionToken: UInt64 = 0
+    private var bypassedDeviceUIDs: Set<String> = []
     private var shouldResumeCalibrationOnReconnect: Bool = false
     public let launchConfig: SnapshotLaunchConfig
 
@@ -233,7 +235,9 @@ public final class AppViewModel: ObservableObject {
                 if store.loadSkippedMacMicrophoneForPhone() {
                     self.skippedMacMicrophoneForPhone = true
                 }
-                if let saved = try? store.loadProfile() {
+                let allSaved = (try? store.loadAllProfiles()) ?? []
+                self.savedProfiles = allSaved
+                if let saved = allSaved.first {
                     self.activeProfile = saved
                     self.selectedIntensity = saved.selectedIntensity
                     self.loudnessAlignEnabled = saved.loudnessAlignEnabled
@@ -308,29 +312,29 @@ public final class AppViewModel: ObservableObject {
             if store.loadSkippedMacMicrophoneForPhone() {
                 skippedMacMicrophoneForPhone = true
             }
-            if let saved = try? store.loadProfile() {
-                activeProfile = saved
-                selectedIntensity = saved.selectedIntensity
-                loudnessAlignEnabled = saved.loudnessAlignEnabled
-                autoEnableOnConnect = saved.deviceBinding.autoEnableOnConnect
+            savedProfiles = (try? store.loadAllProfiles()) ?? []
+            if let currentUID = currentOutputDevice?.uid,
+               let matched = savedProfiles.first(where: { $0.deviceBinding.deviceUID == currentUID }) {
+                activeProfile = matched
+                selectedIntensity = matched.selectedIntensity
+                loudnessAlignEnabled = matched.loudnessAlignEnabled
+                autoEnableOnConnect = matched.deviceBinding.autoEnableOnConnect
+            } else {
+                activeProfile = nil
             }
         }
         if permissionProbe != nil {
             await refreshPermissions(autoAdvance: false)
         }
         if !audioCaptureGranted {
-            appState = (activeProfile != nil) ? .silentTapRecovery : .onboardingPermissions
+            appState = (!savedProfiles.isEmpty || activeProfile != nil) ? .silentTapRecovery : .onboardingPermissions
             startDeviceMonitoring()
             return
         }
-        if activeProfile == nil {
-            appState = .emptyUncalibrated
-        } else {
-            if case .silentTapRecovery = appState {
-                appState = .bypassedOriginal
-            }
-            await reconcileActiveDeviceAndProfile()
+        if case .silentTapRecovery = appState {
+            appState = .bypassedOriginal
         }
+        await reconcileActiveDeviceAndProfile()
         startDeviceMonitoring()
     }
 
@@ -434,38 +438,45 @@ public final class AppViewModel: ObservableObject {
 
     public func reconcileActiveDeviceAndProfile() async {
         guard isOnboardingReady else { return }
-        guard let profile = activeProfile else {
-            if case .onboardingPermissions = appState { appState = .emptyUncalibrated }
-            else if case .deviceDisconnected = appState { appState = .emptyUncalibrated }
-            else if case .silentTapRecovery = appState { appState = .emptyUncalibrated }
-            return
+        if case .wizard = appState { return }
+        if case .silentTapRecovery = appState { return }
+
+        let matchedProfile: CalibrationProfile?
+        if let currentUID = currentOutputDevice?.uid {
+            matchedProfile = savedProfiles.first { $0.deviceBinding.deviceUID == currentUID }
+        } else {
+            matchedProfile = activeProfile ?? savedProfiles.first
         }
-        if autoEnableOnConnect && currentOutputDevice?.uid != profile.deviceBinding.deviceUID {
-            if isCalibratedB {
-                shouldResumeCalibrationOnReconnect = true
-            }
+
+        guard let profile = matchedProfile else {
             stopReferenceTrackIfNeeded()
             dspController?.setABMode(calibratedB: false)
             await tapController?.stop()
             isCalibratedB = false
-            appState = .deviceDisconnected(boundDeviceName: profile.deviceBinding.deviceName)
+            activeProfile = nil
+            appState = .emptyUncalibrated
             return
         }
-        if case .wizard = appState { return }
-        if case .silentTapRecovery = appState { return }
-        if case .deviceDisconnected = appState, shouldResumeCalibrationOnReconnect {
-            shouldResumeCalibrationOnReconnect = false
-            isCalibratedB = true
+
+        let switchedProfile = (activeProfile?.deviceBinding.deviceUID != profile.deviceBinding.deviceUID)
+        activeProfile = profile
+        if switchedProfile {
+            selectedIntensity = profile.selectedIntensity
+            loudnessAlignEnabled = profile.loudnessAlignEnabled
+            autoEnableOnConnect = profile.deviceBinding.autoEnableOnConnect
         }
-        if !isCalibratedB {
-            // User explicitly bypassed to original sound (e.g. "恢复原声" / A-mode):
-            // never auto-restart ProcessTap on CoreAudio device-change callbacks
-            // (including callbacks fired when stop() tears down the AggregateDevice).
+
+        let isDeviceBypassed = bypassedDeviceUIDs.contains(profile.deviceBinding.deviceUID)
+        if isDeviceBypassed {
+            // User explicitly bypassed to original sound on this device:
+            // never auto-restart ProcessTap on CoreAudio device-change callbacks.
+            isCalibratedB = false
             dspController?.setABMode(calibratedB: false)
             appState = .bypassedOriginal
             return
         }
 
+        isCalibratedB = true
         if let preset = profile.presets[selectedIntensity] {
             let sr = currentOutputDevice?.sampleRate ?? profile.deviceBinding.sampleRate
             dspController?.updateSampleRate(sr)
@@ -473,6 +484,9 @@ public final class AppViewModel: ObservableObject {
             dspController?.setLoudnessAlign(enabled: loudnessAlignEnabled)
         }
         if let targetUID = currentOutputDevice?.uid ?? Optional(profile.deviceBinding.deviceUID) {
+            if let tap = tapController, await tap.isRunning, await tap.activeDeviceUID != targetUID {
+                await tap.stop()
+            }
             do {
                 try await tapController?.start(targetOutputDeviceUID: targetUID)
                 lastAudioErrorMessage = nil
@@ -489,10 +503,27 @@ public final class AppViewModel: ObservableObject {
             appState = .silentTapRecovery
             return
         }
-        dspController?.setABMode(calibratedB: isCalibratedB)
-        appState = isCalibratedB
-            ? .activeABPreview(isCalibratedB: true, intensity: selectedIntensity)
-            : .bypassedOriginal
+        dspController?.setABMode(calibratedB: true)
+        appState = .activeABPreview(isCalibratedB: true, intensity: selectedIntensity)
+    }
+
+    internal func upsertSavedProfile(_ profile: CalibrationProfile) {
+        savedProfiles.removeAll { $0.deviceBinding.deviceUID == profile.deviceBinding.deviceUID }
+        savedProfiles.insert(profile, at: 0)
+    }
+
+    public func deleteSavedProfile(forDeviceUID deviceUID: String) async {
+        try? profileStore?.deleteProfile(forDeviceUID: deviceUID)
+        savedProfiles.removeAll { $0.deviceBinding.deviceUID == deviceUID }
+        bypassedDeviceUIDs.remove(deviceUID)
+        if activeProfile?.deviceBinding.deviceUID == deviceUID {
+            stopReferenceTrackIfNeeded()
+            dspController?.setABMode(calibratedB: false)
+            await tapController?.stop()
+            isCalibratedB = false
+            activeProfile = nil
+            appState = .emptyUncalibrated
+        }
     }
 
     // MARK: - Onboarding & TCC Silent Tap Recovery
@@ -642,7 +673,7 @@ public final class AppViewModel: ObservableObject {
 
     public func completeOnboardingIfReadyAsync() async {
         guard isOnboardingReady else { return }
-        if activeProfile != nil {
+        if activeProfile != nil || !savedProfiles.isEmpty {
             if case .silentTapRecovery = appState {
                 appState = .bypassedOriginal
             }
@@ -1056,7 +1087,9 @@ public final class AppViewModel: ObservableObject {
 
     private func finishClosedLoop(with profile: CalibrationProfile) {
         preWizardSnapshot = nil
+        bypassedDeviceUIDs.remove(profile.deviceBinding.deviceUID)
         activeProfile = profile
+        upsertSavedProfile(profile)
         selectedIntensity = profile.selectedIntensity
         loudnessAlignEnabled = profile.loudnessAlignEnabled
         previewBeforeCurve = profile.verificationReport.H_A_avg
@@ -1121,9 +1154,14 @@ public final class AppViewModel: ObservableObject {
     }
 
     public func setABMode(calibratedB: Bool) {
-        guard activeProfile != nil else { return }
+        guard let profile = activeProfile else { return }
         if case .deviceDisconnected = appState { return }
-        if !calibratedB { shouldResumeCalibrationOnReconnect = false }
+        if calibratedB {
+            bypassedDeviceUIDs.remove(profile.deviceBinding.deviceUID)
+        } else {
+            shouldResumeCalibrationOnReconnect = false
+            bypassedDeviceUIDs.insert(profile.deviceBinding.deviceUID)
+        }
         isCalibratedB = calibratedB
         dspController?.setABMode(calibratedB: calibratedB)
         appState = calibratedB ? .activeABPreview(isCalibratedB: true, intensity: selectedIntensity) : .bypassedOriginal
@@ -1135,15 +1173,17 @@ public final class AppViewModel: ObservableObject {
     }
 
     public func setABModeAsync(calibratedB: Bool) async {
-        guard activeProfile != nil else { return }
+        guard let profile = activeProfile else { return }
         if case .deviceDisconnected = appState { return }
         if calibratedB {
+            bypassedDeviceUIDs.remove(profile.deviceBinding.deviceUID)
             guard await ensureTapRunningAndApplyActiveProfile() else { return }
             isCalibratedB = true
             dspController?.setABMode(calibratedB: true)
             appState = .activeABPreview(isCalibratedB: true, intensity: selectedIntensity)
         } else {
             shouldResumeCalibrationOnReconnect = false
+            bypassedDeviceUIDs.insert(profile.deviceBinding.deviceUID)
             isCalibratedB = false
             dspController?.setABMode(calibratedB: false)
             appState = .bypassedOriginal
@@ -1156,6 +1196,7 @@ public final class AppViewModel: ObservableObject {
         profile.selectedIntensity = intensity
         profile.updatedAt = Date()
         activeProfile = profile
+        upsertSavedProfile(profile)
         try? profileStore?.saveProfile(profile)
         if let preset = profile.presets[intensity] {
             dspController?.applyPreset(preset, sampleRate: profile.deviceBinding.sampleRate)
@@ -1170,6 +1211,7 @@ public final class AppViewModel: ObservableObject {
             profile.loudnessAlignEnabled = enabled
             profile.updatedAt = Date()
             activeProfile = profile
+            upsertSavedProfile(profile)
             try? profileStore?.saveProfile(profile)
         }
     }
@@ -1294,6 +1336,9 @@ public final class AppViewModel: ObservableObject {
     public func restoreOriginalSound() async {
         stopReferenceTrackIfNeeded()
         shouldResumeCalibrationOnReconnect = false
+        if let uid = activeProfile?.deviceBinding.deviceUID {
+            bypassedDeviceUIDs.insert(uid)
+        }
         isCalibratedB = false
         dspController?.setABMode(calibratedB: false)
         if activeProfile != nil { appState = .bypassedOriginal }

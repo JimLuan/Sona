@@ -46,7 +46,6 @@ public final class MenuBarController: NSObject {
     private func configurePopover() {
         popover.behavior = .transient
         popover.animates = true
-        popover.contentSize = NSSize(width: DesignTokens.popoverWidth, height: 274)
         let rootView = MenuBarPopoverView(
             viewModel: viewModel,
             onOpenMainWindow: { [weak self] in
@@ -59,7 +58,7 @@ public final class MenuBarController: NSObject {
             }
         )
         let hostingController = NSHostingController(rootView: rootView)
-        hostingController.preferredContentSize = NSSize(width: DesignTokens.popoverWidth, height: 274)
+        hostingController.sizingOptions = .preferredContentSize
         popover.contentViewController = hostingController
     }
 
@@ -90,8 +89,12 @@ public final class MenuBarController: NSObject {
 
     public func showPopoverProgrammatically() {
         guard let button = statusItem.button else { return }
+        showPopover(relativeTo: button.bounds, of: button)
+    }
+
+    internal func showPopover(relativeTo positioningRect: NSRect, of positioningView: NSView) {
         if !popover.isShown {
-            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            popover.show(relativeTo: positioningRect, of: positioningView, preferredEdge: .minY)
         }
         popover.contentViewController?.view.window?.makeKey()
     }
@@ -100,6 +103,14 @@ public final class MenuBarController: NSObject {
         if popover.isShown {
             popover.performClose(nil)
         }
+    }
+
+    internal var popoverWindow: NSWindow? {
+        popover.contentViewController?.view.window
+    }
+
+    internal var currentPopoverContentSize: NSSize {
+        popover.contentSize
     }
 }
 
@@ -167,13 +178,13 @@ public struct MenuBarPopoverView: View {
                 .padding(3)
                 .background(
                     RoundedRectangle(cornerRadius: DesignTokens.smallCornerRadius + 2, style: .continuous)
-                        .fill(DesignTokens.surfaceControl)
+                        .fill(Color.primary.opacity(0.06))
                 )
                 .disabled(isDisconnectedOrUnavailable)
                 .opacity(isDisconnectedOrUnavailable ? 0.55 : 1.0)
 
-                if isDisconnectedOrUnavailable {
-                    Text("连接 \(viewModel.boundDeviceName) 后自动启用")
+                if let hint = unavailableHintText {
+                    Text(hint)
                         .font(DesignTokens.fontCaption)
                         .foregroundStyle(DesignTokens.textSecondary)
                 }
@@ -193,11 +204,12 @@ public struct MenuBarPopoverView: View {
                             .foregroundStyle(isSelected ? Color.white : DesignTokens.textPrimary)
                             .background(
                                 RoundedRectangle(cornerRadius: DesignTokens.smallCornerRadius, style: .continuous)
-                                    .fill(isSelected ? DesignTokens.accentCalibrated : DesignTokens.surfaceControl)
+                                    .fill(isSelected ? DesignTokens.accentCalibrated : Color.primary.opacity(0.06))
                             )
                     }
                     .buttonStyle(.plain)
                     .disabled(isDisconnectedOrUnavailable)
+                    .opacity(isDisconnectedOrUnavailable ? 0.55 : 1.0)
                 }
             }
 
@@ -227,7 +239,19 @@ public struct MenuBarPopoverView: View {
         }
         .padding(14)
         .frame(width: DesignTokens.popoverWidth)
-        .background(DesignTokens.surfaceCanvas)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var unavailableHintText: String? {
+        guard isDisconnectedOrUnavailable else { return nil }
+        switch viewModel.appState {
+        case .deviceDisconnected(let boundName):
+            return "连接 \(boundName) 后自动启用"
+        case .silentTapRecovery, .onboardingPermissions:
+            return "请先在主窗口放行系统声音权限"
+        default:
+            return "当前设备尚未校准，打开主窗口即可一键校准"
+        }
     }
 
     private var badgeColor: Color {

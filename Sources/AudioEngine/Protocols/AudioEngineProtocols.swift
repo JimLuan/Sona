@@ -258,10 +258,13 @@ public protocol SystemPermissionProbing: Sendable {
     func probeAudioCaptureAccess(targetOutputDeviceUID: String?) async -> AudioCaptureProbeResult
 }
 
-/// Persistent storage for calibration profile, device binding, and full uninstall cleanup.
+/// Persistent storage for calibration profiles, per-device bindings, and full uninstall cleanup.
 public protocol ProfileStoring: Sendable {
     func loadProfile() throws -> CalibrationProfile?
+    func loadAllProfiles() throws -> [CalibrationProfile]
+    func loadProfile(forDeviceUID deviceUID: String) throws -> CalibrationProfile?
     func saveProfile(_ profile: CalibrationProfile) throws
+    func deleteProfile(forDeviceUID deviceUID: String) throws
     func clearAllData() throws
 
     func loadSkippedMacMicrophoneForPhone() -> Bool
@@ -271,6 +274,16 @@ public protocol ProfileStoring: Sendable {
 }
 
 public extension ProfileStoring {
+    func loadAllProfiles() throws -> [CalibrationProfile] {
+        if let profile = try loadProfile() {
+            return [profile]
+        }
+        return []
+    }
+    func loadProfile(forDeviceUID deviceUID: String) throws -> CalibrationProfile? {
+        try loadAllProfiles().first { $0.deviceBinding.deviceUID == deviceUID }
+    }
+    func deleteProfile(forDeviceUID deviceUID: String) throws {}
     func loadSkippedMacMicrophoneForPhone() -> Bool { false }
     func saveSkippedMacMicrophoneForPhone(_ skipped: Bool) {}
     func loadLastVerifiedAudioCaptureAt() -> Date? { nil }

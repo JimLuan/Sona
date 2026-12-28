@@ -67,7 +67,7 @@ public struct ABWorkspaceView: View {
             case .deviceDisconnected(let boundName):
                 return (DesignTokens.statusWarning, "未检测到「\(boundName)」· 当前为系统原声")
             case .emptyUncalibrated:
-                return (DesignTokens.accentCalibrated, "当前音箱：\(viewModel.currentOutputDevice?.name ?? viewModel.boundDeviceName)")
+                return (DesignTokens.textSecondary, "当前输出：\(viewModel.currentOutputDevice?.name ?? viewModel.boundDeviceName) · 未校准")
             default:
                 return (DesignTokens.textSecondary, viewModel.boundDeviceName)
             }
@@ -118,6 +118,11 @@ public struct ABWorkspaceView: View {
                 }
                 .buttonStyle(.plain)
                 .padding(.top, 6)
+                if !viewModel.savedProfiles.isEmpty {
+                    Text("已保存 \(viewModel.savedProfiles.count) 台其他设备的校准档案，切回时将自动启用")
+                        .font(DesignTokens.fontCaption)
+                        .foregroundStyle(DesignTokens.textSecondary)
+                }
             }
             .a3Card(padding: 24)
             Spacer(minLength: 10)

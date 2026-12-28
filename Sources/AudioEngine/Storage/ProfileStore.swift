@@ -15,6 +15,7 @@ public final class ProfileStore: ProfileStoring, Sendable {
 
     public let baseDirectoryURL: URL
     public let profileFileURL: URL
+    public let profilesFileURL: URL
     public let userDefaultsSuiteName: String
 
     public init(
@@ -36,17 +37,42 @@ public final class ProfileStore: ProfileStoring, Sendable {
         }
         self.baseDirectoryURL = resolvedDir
         self.profileFileURL = resolvedDir.appendingPathComponent("calibration-profile.json")
+        self.profilesFileURL = resolvedDir.appendingPathComponent("calibration-profiles.json")
         self.userDefaultsSuiteName = userDefaultsSuiteName
     }
 
     public func loadProfile() throws -> CalibrationProfile? {
-        guard FileManager.default.fileExists(atPath: profileFileURL.path) else {
-            return nil
+        if let first = try loadAllProfiles().first {
+            return first
         }
-        let data = try Data(contentsOf: profileFileURL)
+        return nil
+    }
+
+    public func loadAllProfiles() throws -> [CalibrationProfile] {
+        let fm = FileManager.default
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return try decoder.decode(CalibrationProfile.self, from: data)
+
+        var profiles: [CalibrationProfile] = []
+        if fm.fileExists(atPath: profilesFileURL.path) {
+            let data = try Data(contentsOf: profilesFileURL)
+            profiles = try decoder.decode([CalibrationProfile].self, from: data)
+        }
+
+        // Migrate / merge legacy single-profile file if present and not yet in the list
+        if fm.fileExists(atPath: profileFileURL.path) {
+            let data = try Data(contentsOf: profileFileURL)
+            let legacy = try decoder.decode(CalibrationProfile.self, from: data)
+            if !profiles.contains(where: { $0.deviceBinding.deviceUID == legacy.deviceBinding.deviceUID }) {
+                profiles.append(legacy)
+            }
+        }
+
+        return profiles.sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    public func loadProfile(forDeviceUID deviceUID: String) throws -> CalibrationProfile? {
+        try loadAllProfiles().first { $0.deviceBinding.deviceUID == deviceUID }
     }
 
     public func saveProfile(_ profile: CalibrationProfile) throws {
@@ -57,8 +83,17 @@ public final class ProfileStore: ProfileStoring, Sendable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
-        let data = try encoder.encode(profile)
-        try data.write(to: profileFileURL, options: .atomic)
+
+        var profiles = (try? loadAllProfiles()) ?? []
+        profiles.removeAll { $0.deviceBinding.deviceUID == profile.deviceBinding.deviceUID }
+        profiles.insert(profile, at: 0)
+
+        let listData = try encoder.encode(profiles)
+        try listData.write(to: profilesFileURL, options: .atomic)
+
+        // Keep legacy single-profile file updated with the most recent profile for compatibility
+        let singleData = try encoder.encode(profile)
+        try singleData.write(to: profileFileURL, options: .atomic)
 
         if let defaults = UserDefaults(suiteName: userDefaultsSuiteName) {
             defaults.set(profile.deviceBinding.deviceUID, forKey: DefaultsKey.boundDeviceUID)
@@ -69,8 +104,37 @@ public final class ProfileStore: ProfileStoring, Sendable {
         }
     }
 
+    public func deleteProfile(forDeviceUID deviceUID: String) throws {
+        let fm = FileManager.default
+        var profiles = (try? loadAllProfiles()) ?? []
+        profiles.removeAll { $0.deviceBinding.deviceUID == deviceUID }
+
+        if profiles.isEmpty {
+            if fm.fileExists(atPath: profilesFileURL.path) {
+                try fm.removeItem(at: profilesFileURL)
+            }
+            if fm.fileExists(atPath: profileFileURL.path) {
+                try fm.removeItem(at: profileFileURL)
+            }
+            return
+        }
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let listData = try encoder.encode(profiles)
+        try listData.write(to: profilesFileURL, options: .atomic)
+        if let latest = profiles.first {
+            let singleData = try encoder.encode(latest)
+            try singleData.write(to: profileFileURL, options: .atomic)
+        }
+    }
+
     public func clearAllData() throws {
         let fm = FileManager.default
+        if fm.fileExists(atPath: profilesFileURL.path) {
+            try fm.removeItem(at: profilesFileURL)
+        }
         if fm.fileExists(atPath: profileFileURL.path) {
             try fm.removeItem(at: profileFileURL)
         }

@@ -466,6 +466,7 @@ extension AppViewModel {
             )
             profile.updatedAt = Date()
             activeProfile = profile
+            upsertSavedProfile(profile)
             try? profileStore?.saveProfile(profile)
         }
         await reconcileActiveDeviceAndProfile()
@@ -474,12 +475,18 @@ extension AppViewModel {
     public func rebindOutputDevice(_ device: AudioDeviceDescriptor) async {
         currentOutputDevice = device
         if var profile = activeProfile {
+            let oldUID = profile.deviceBinding.deviceUID
             profile.deviceBinding = OutputDeviceBinding(
                 deviceUID: device.uid, deviceName: device.name,
                 sampleRate: device.sampleRate, autoEnableOnConnect: autoEnableOnConnect
             )
             profile.updatedAt = Date()
+            if oldUID != device.uid {
+                try? profileStore?.deleteProfile(forDeviceUID: oldUID)
+                savedProfiles.removeAll { $0.deviceBinding.deviceUID == oldUID }
+            }
             activeProfile = profile
+            upsertSavedProfile(profile)
             try? profileStore?.saveProfile(profile)
         }
         await reconcileActiveDeviceAndProfile()
@@ -513,6 +520,7 @@ extension AppViewModel {
         }
 
         activeProfile = nil
+        savedProfiles = []
         appState = .emptyUncalibrated
         guard recycleAppBundle, launchConfig.state == nil else {
             uninstallStatusMessage = "所有校准配置与缓存已彻底清理，已恢复系统原声。"

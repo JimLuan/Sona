@@ -338,18 +338,19 @@ struct AppViewModelTests {
         await vm.bootstrap()
         #expect(vm.appState == .activeABPreview(isCalibratedB: true, intensity: .standard))
 
-        // Switch away to MacBook Speakers -> bypasses DSP, stops Tap, enters deviceDisconnected
+        // Switch away to uncalibrated MacBook Speakers -> bypasses DSP, stops Tap, enters emptyUncalibrated
         await vm.handleOutputDeviceChanged(A3SampleAcousticFixtures.sampleBuiltInSpeaker)
-        #expect(vm.appState == .deviceDisconnected(boundDeviceName: A3SampleAcousticFixtures.sampleSpeaker.name))
+        #expect(vm.appState == .emptyUncalibrated)
+        #expect(vm.activeProfile == nil)
         #expect(!vm.isCalibratedB)
         #expect(dsp.abModes.last == false)
         let stopCountAfterDisconnect = await tap.stopCount
         #expect(stopCountAfterDisconnect >= 1)
 
-        // Reconnect bound A3 -> restarts Tap & restores profile
-        vm.isCalibratedB = true
+        // Reconnect calibrated speaker -> restarts Tap & restores its saved profile automatically
         await vm.handleOutputDeviceChanged(A3SampleAcousticFixtures.sampleSpeaker)
         #expect(vm.appState == .activeABPreview(isCalibratedB: true, intensity: .standard))
+        #expect(vm.activeProfile?.deviceBinding.deviceUID == A3SampleAcousticFixtures.sampleSpeaker.uid)
         let startCountAfterReconnect = await tap.startCount
         #expect(startCountAfterReconnect >= 2)
     }
