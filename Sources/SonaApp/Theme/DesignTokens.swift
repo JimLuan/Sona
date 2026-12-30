@@ -37,6 +37,11 @@ public enum DesignTokens {
         darkHex: 0x2EC4B0
     )
 
+    public static let accentCalibratedForeground = adaptiveColor(
+        lightHex: 0xFFFFFF,
+        darkHex: 0x0B1917
+    )
+
     public static let accentBefore = adaptiveColor(
         lightHex: 0xD96B43,
         darkHex: 0xEC865E
@@ -71,18 +76,18 @@ public enum DesignTokens {
     public static let popoverWidth: CGFloat = 300
 
     public static let windowHorizontalPadding: CGFloat = 20
-    public static let windowTopPadding: CGFloat = 36
-    public static let windowBottomPadding: CGFloat = 20
+    public static let windowTopPadding: CGFloat = 12
+    public static let windowBottomPadding: CGFloat = 16
 
-    public static let cardSpacing: CGFloat = 14
-    public static let cardPadding: CGFloat = 16
+    public static let cardSpacing: CGFloat = 12
+    public static let cardPadding: CGFloat = 14
     public static let cardCornerRadius: CGFloat = 14
     public static let controlCornerRadius: CGFloat = 10
     public static let smallCornerRadius: CGFloat = 8
 
     public static let primaryButtonHeight: CGFloat = 44
     public static let iconButtonSize: CGFloat = 28
-    public static let curveCanvasHeight: CGFloat = 148
+    public static let curveCanvasHeight: CGFloat = 140
     public static let qrCodeSize: CGFloat = 180
     public static let qrQuietZonePadding: CGFloat = 14
 

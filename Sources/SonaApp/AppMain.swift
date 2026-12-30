@@ -330,7 +330,7 @@ final class SonaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         self.viewModel = SonaAppDependencyAssembly.makeViewModel(launchConfig: launchConfig)
         super.init()
     }
-    private var mainWindow: NSWindow?
+    internal private(set) var mainWindow: NSWindow?
     private var menuBarController: MenuBarController?
     private var sigtermSource: DispatchSourceSignal?
 
@@ -373,6 +373,13 @@ final class SonaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            showMainWindow()
+        }
+        return true
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         viewModel.stopReferenceTrackIfNeeded()
         let vm = viewModel
@@ -386,6 +393,7 @@ final class SonaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         sender.orderOut(nil)
+        NSApp.setActivationPolicy(.accessory)
         return false
     }
 
@@ -400,9 +408,11 @@ final class SonaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.isMovableByWindowBackground = true
+        let hostingController = NSHostingController(rootView: RootContentView(viewModel: viewModel))
+        hostingController.sizingOptions = []
+        window.contentViewController = hostingController
         window.minSize = NSSize(width: DesignTokens.windowMinWidth, height: DesignTokens.windowMinHeight)
         window.setContentSize(NSSize(width: DesignTokens.windowDefaultWidth, height: DesignTokens.windowDefaultHeight))
-        window.contentViewController = NSHostingController(rootView: RootContentView(viewModel: viewModel))
         window.delegate = self
         window.center()
         self.mainWindow = window

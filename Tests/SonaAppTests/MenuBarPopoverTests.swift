@@ -113,4 +113,40 @@ struct MenuBarPopoverTests {
         // Disconnected state includes the extra auto-enable hint line, so it must dynamically grow taller
         #expect(disconnectedLight.contentFrame.height > connectedLight.contentFrame.height + 10.0)
     }
+
+    @Test("Closing main window hides from Dock (.accessory) and reopening restores .regular at 520x680")
+    @MainActor
+    func windowCloseHidesFromDockAndPreservesDefaultSize() {
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.regular)
+        NSApp.finishLaunching()
+
+        let delegate = SonaAppDelegate(launchConfig: SnapshotLaunchConfig(state: .activeAB, appearance: .light))
+        delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+
+        guard let window = delegate.mainWindow else {
+            Issue.record("mainWindow was nil after applicationDidFinishLaunching")
+            return
+        }
+
+        // Default content size must honor 520x680 (not shrink to 480x620 minSize)
+        #expect(abs(window.contentLayoutRect.width - DesignTokens.windowDefaultWidth) <= 2.0)
+        #expect(abs(window.contentRect(forFrameRect: window.frame).height - DesignTokens.windowDefaultHeight) <= 2.0)
+        #expect(NSApp.activationPolicy() == .regular)
+
+        // Closing the window hides it and removes the app from the Dock
+        let shouldClose = delegate.windowShouldClose(window)
+        #expect(shouldClose == false)
+        #expect(window.isVisible == false)
+        #expect(NSApp.activationPolicy() == .accessory)
+
+        // Reopening restores the window and Dock presence
+        let handled = delegate.applicationShouldHandleReopen(NSApp, hasVisibleWindows: false)
+        #expect(handled == true)
+        #expect(NSApp.activationPolicy() == .regular)
+
+        // Clean up test window back to accessory for test runner
+        _ = delegate.windowShouldClose(window)
+    }
 }

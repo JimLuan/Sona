@@ -201,7 +201,7 @@ public struct MenuBarPopoverView: View {
                             .font(DesignTokens.fontCaptionMedium)
                             .frame(maxWidth: .infinity)
                             .frame(height: 30)
-                            .foregroundStyle(isSelected ? Color.white : DesignTokens.textPrimary)
+                            .foregroundStyle(isSelected ? DesignTokens.accentCalibratedForeground : DesignTokens.textPrimary)
                             .background(
                                 RoundedRectangle(cornerRadius: DesignTokens.smallCornerRadius, style: .continuous)
                                     .fill(isSelected ? DesignTokens.accentCalibrated : Color.primary.opacity(0.06))
@@ -272,7 +272,7 @@ public struct MenuBarPopoverView: View {
                 .font(DesignTokens.fontBodyMedium)
                 .frame(maxWidth: .infinity)
                 .frame(height: 30)
-                .foregroundStyle(isSelected && isCalibrated ? Color.white : DesignTokens.textPrimary)
+                .foregroundStyle(isSelected && isCalibrated ? DesignTokens.accentCalibratedForeground : DesignTokens.textPrimary)
                 .background(
                     RoundedRectangle(cornerRadius: DesignTokens.smallCornerRadius, style: .continuous)
                         .fill(

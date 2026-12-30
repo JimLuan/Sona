@@ -114,18 +114,29 @@ public struct FrequencyCurveView: View {
             )
 
             if showZoneLabels {
-                HStack(spacing: 0) {
-                    Text("超低音")
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Text("易轰头低音")
-                        .frame(maxWidth: .infinity, alignment: .center)
-                    Text("温暖低音")
-                        .frame(maxWidth: .infinity, alignment: .center)
-                    Text("人声与高频原味保留")
-                        .frame(maxWidth: .infinity, alignment: .trailing)
+                GeometryReader { geo in
+                    // Aligns with the 300 Hz dashed divider: log10(300/20) / log10(20000/20) ≈ 0.392
+                    let splitRatio: CGFloat = 0.392
+                    let lowWidth = max(120, geo.size.width * splitRatio)
+                    HStack(spacing: 0) {
+                        HStack(spacing: 4) {
+                            Text("超低音")
+                            Spacer(minLength: 2)
+                            Text("易轰头低音")
+                            Spacer(minLength: 2)
+                            Text("温暖低音")
+                        }
+                        .frame(width: lowWidth)
+
+                        Text("人声与高频原味保留")
+                            .frame(maxWidth: .infinity, alignment: .center)
+                    }
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .font(DesignTokens.fontCaption)
+                    .foregroundStyle(DesignTokens.textSecondary)
                 }
-                .font(DesignTokens.fontCaption)
-                .foregroundStyle(DesignTokens.textSecondary)
+                .frame(height: 16)
             }
         }
     }

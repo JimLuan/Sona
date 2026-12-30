@@ -210,46 +210,59 @@ public struct ABWorkspaceView: View {
     // MARK: - S4 / S5 Active A/B Preview & Curve Card
 
     private var activeABWorkspaceContent: some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: DesignTokens.cardSpacing) {
-                if viewModel.showFirstTimeBanner {
-                    HStack(spacing: 8) {
-                        Image(systemName: "checkmark.seal.fill").foregroundStyle(DesignTokens.accentCalibrated)
-                        Text("校准已生效！点击下方「已校准 / 原声」听听低频变化").font(DesignTokens.fontCaptionMedium).foregroundStyle(DesignTokens.textPrimary)
-                        Spacer()
-                        Button { viewModel.showFirstTimeBanner = false } label: {
-                            Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(DesignTokens.textSecondary)
+        VStack(alignment: .leading, spacing: DesignTokens.cardSpacing) {
+            ScrollViewReader { proxy in
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: DesignTokens.cardSpacing) {
+                        if viewModel.showFirstTimeBanner {
+                            HStack(spacing: 8) {
+                                Image(systemName: "checkmark.seal.fill").foregroundStyle(DesignTokens.accentCalibrated)
+                                Text("校准已生效！点击下方「已校准 / 原声」听听低频变化").font(DesignTokens.fontCaptionMedium).foregroundStyle(DesignTokens.textPrimary)
+                                Spacer()
+                                Button { viewModel.showFirstTimeBanner = false } label: {
+                                    Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(DesignTokens.textSecondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 12).padding(.vertical, 8)
+                            .background(RoundedRectangle(cornerRadius: DesignTokens.controlCornerRadius, style: .continuous).fill(DesignTokens.accentCalibrated.opacity(0.12)))
                         }
-                        .buttonStyle(.plain)
-                    }
-                    .padding(.horizontal, 12).padding(.vertical, 9)
-                    .background(RoundedRectangle(cornerRadius: DesignTokens.controlCornerRadius, style: .continuous).fill(DesignTokens.accentCalibrated.opacity(0.12)))
-                }
 
-                if let errMsg = viewModel.lastAudioErrorMessage, !errMsg.isEmpty {
-                    HStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(DesignTokens.statusWarning)
-                        Text(errMsg).font(DesignTokens.fontCaption).foregroundStyle(DesignTokens.textSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer()
-                        Button { viewModel.lastAudioErrorMessage = nil } label: {
-                            Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(DesignTokens.textSecondary)
+                        if let errMsg = viewModel.lastAudioErrorMessage, !errMsg.isEmpty {
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(DesignTokens.statusWarning)
+                                Text(errMsg).font(DesignTokens.fontCaption).foregroundStyle(DesignTokens.textSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer()
+                                Button { viewModel.lastAudioErrorMessage = nil } label: {
+                                    Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(DesignTokens.textSecondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 12).padding(.vertical, 8)
+                            .background(RoundedRectangle(cornerRadius: DesignTokens.controlCornerRadius, style: .continuous).fill(DesignTokens.statusWarning.opacity(0.10)))
                         }
-                        .buttonStyle(.plain)
-                    }
-                    .padding(.horizontal, 12).padding(.vertical, 9)
-                    .background(RoundedRectangle(cornerRadius: DesignTokens.controlCornerRadius, style: .continuous).fill(DesignTokens.statusWarning.opacity(0.10)))
-                }
 
-                heroABControlCard
-                measuredResultCurveCard
-                bottomActionBar
+                        heroABControlCard
+                        measuredResultCurveCard
+                    }
+                    .padding(.bottom, 2)
+                }
+                .onChange(of: viewModel.showProCurveDetails) { _, expanded in
+                    if expanded {
+                        withAnimation(DesignTokens.snappyAnimation) {
+                            proxy.scrollTo("proCurveDetails", anchor: .bottom)
+                        }
+                    }
+                }
             }
+
+            bottomActionBar
         }
     }
 
     private var heroABControlCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 4) {
                 abSegmentButton(title: "已校准", subtitle: "低频平顺", isSelected: viewModel.isCalibratedB, activeColor: DesignTokens.accentCalibrated) {
                     Task { await viewModel.setABModeAsync(calibratedB: true) }
@@ -261,15 +274,15 @@ public struct ABWorkspaceView: View {
             .padding(4)
             .background(RoundedRectangle(cornerRadius: DesignTokens.controlCornerRadius + 2, style: .continuous).fill(DesignTokens.surfaceControl))
 
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
                     ForEach(CalibrationIntensity.allCases, id: \.self) { tier in
                         let isSelected = viewModel.selectedIntensity == tier
                         Button { viewModel.setIntensity(tier) } label: {
                             Text(tier == .standard ? "标准（推荐）" : tier.displayName)
                                 .font(DesignTokens.fontCaptionMedium)
-                                .frame(maxWidth: .infinity).frame(height: 32)
-                                .foregroundStyle(isSelected ? Color.white : DesignTokens.textPrimary)
+                                .frame(maxWidth: .infinity).frame(height: 30)
+                                .foregroundStyle(isSelected ? DesignTokens.accentCalibratedForeground : DesignTokens.textPrimary)
                                 .background(
                                     RoundedRectangle(cornerRadius: DesignTokens.smallCornerRadius, style: .continuous)
                                         .fill(isSelected ? DesignTokens.accentCalibrated : DesignTokens.surfaceControl)
@@ -283,12 +296,12 @@ public struct ABWorkspaceView: View {
 
             Divider()
 
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 10) {
                     Button { Task { await viewModel.toggleReferenceTrackAsync() } } label: {
                         Image(systemName: viewModel.isPlayingReferenceTrack ? "pause.fill" : "play.fill")
                             .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(Color.white)
+                            .foregroundStyle(DesignTokens.accentCalibratedForeground)
                             .frame(width: 32, height: 32)
                             .background(Circle().fill(DesignTokens.accentCalibrated))
                     }
@@ -306,6 +319,7 @@ public struct ABWorkspaceView: View {
                         Text("响度对齐").font(DesignTokens.fontCaptionMedium).foregroundStyle(DesignTokens.textSecondary)
                     }
                     .toggleStyle(.switch)
+                    .tint(DesignTokens.accentCalibrated)
                     .controlSize(.mini)
                     .help("自动保持校准前后音量一致，对比更公平")
                 }
@@ -324,10 +338,10 @@ public struct ABWorkspaceView: View {
         return Button(action: action) {
             HStack(spacing: 6) {
                 Text(title).font(DesignTokens.fontBodySemibold)
-                Text(subtitle).font(DesignTokens.fontCaption).opacity(isSelected ? 0.9 : 0.65)
+                Text(subtitle).font(DesignTokens.fontCaption).opacity(isSelected ? 0.88 : 0.65)
             }
             .frame(maxWidth: .infinity).frame(height: DesignTokens.primaryButtonHeight - 6)
-            .foregroundStyle(isCalibratedFill ? Color.white : DesignTokens.textPrimary)
+            .foregroundStyle(isCalibratedFill ? DesignTokens.accentCalibratedForeground : DesignTokens.textPrimary)
             .background(RoundedRectangle(cornerRadius: DesignTokens.controlCornerRadius - 2, style: .continuous).fill(isSelected ? activeColor : Color.clear))
         }
         .buttonStyle(.plain)
@@ -380,6 +394,7 @@ public struct ABWorkspaceView: View {
                     activePreset: activePreset,
                     displayMetrics: displayMetrics
                 )
+                .id("proCurveDetails")
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "chart.xyaxis.line").font(.system(size: 11.5))
